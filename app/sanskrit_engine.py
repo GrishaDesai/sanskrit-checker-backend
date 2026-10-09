@@ -13,6 +13,7 @@ spelling corrector, Paninian sandhi rules, and Karaka/Syntax engine to:
   7. Identify and decompose Sanskrit compounds (Samāsa analysis).
 """
 
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 import re
@@ -24,6 +25,8 @@ from vidyut.lipi import Scheme, transliterate
 
 from app.lexicon import SupplementalLexicon
 from app.sandhi_checker import SandhiChecker
+from app.scholar_proposer import ScholarProposer
+from app.segment_proposer import SegmentProposer
 from app.karaka_syntax import (
     KarakaSyntaxEngine, SyntaxIssue, SamasaAnalysis, PRONOUN_MAP, _pronoun_lookup,
     AVYAYA_KRT, _strip_it_markers,
@@ -35,60 +38,6 @@ from app.verb_grammar import VerbForm, VerbGrammar
 WORD_PATTERN = re.compile(
     r"[\u0901-\u0939\u093d-\u094f\u0951-\u0954\u0958-\u0963\u0970-\u097f]+"
 )
-
-# Common Sanskrit grammatical error patterns and their Paninian corrections
-COMMON_GRAMMAR_SUGGESTIONS: dict[str, tuple[str, str, str]] = {
-    "gamati": (
-        "gacCati",
-        "इषुगमियमां छः (७.३.७७)",
-        "धातु 'गम्' (gam) takes 'गच्छ' आदेश in सार्वधातुक लट् लकार प्रथम पुरुष: गच्छति (not गमति)",
-    ),
-    "gamatas": (
-        "gacCatas",
-        "इषुगमियमां छः (७.३.७७)",
-        "धातु 'गम्' (gam) takes 'गच्छ' आदेश: गच्छतः",
-    ),
-    "gamanti": (
-        "gacCanti",
-        "इषुगमियमां छः (७.३.७७)",
-        "धातु 'गम्' (gam) takes 'गच्छ' आदेश: गच्छन्ति",
-    ),
-    "gamasi": (
-        "gacCasi",
-        "इषुगमियमां छः (७.३.७७)",
-        "धातु 'गम्' (gam) takes 'गच्छ' आदेश: गच्छसि",
-    ),
-    "gamaTa": (
-        "gacCaTa",
-        "इषुगमियमां छः (७.३.७७)",
-        "धातु 'गम्' (gam) takes 'गच्छ' आदेश: गच्छथ",
-    ),
-    "gamAmi": (
-        "gacCAmi",
-        "इषुगमियमां छः (७.३.७७)",
-        "धातु 'गम्' (gam) takes 'गच्छ' आदेश: गच्छामि",
-    ),
-    "sTAti": (
-        "tizWati",
-        "पाघ्राध्मास्था... (७.३.७८)",
-        "धातु 'स्था' (sthā) takes 'तिष्ठ' आदेश in लट् लकार: तिष्ठति",
-    ),
-    "dfSyati": (
-        "paSyati",
-        "पाघ्राध्मास्था... (७.३.७८)",
-        "धातु 'दृश्' (dṛś) takes 'पश्य' आदेश in लट् लकार परस्मैपद: पश्यति",
-    ),
-    "GrAti": (
-        "jiGrati",
-        "पाघ्राध्मास्था... (७.३.७८)",
-        "धातु 'घ्रा' (ghrā) takes 'जिघ्र' आदेश: जिघ्रति",
-    ),
-    "pAti": (
-        "pibati",
-        "पाघ्राध्मास्था... (७.३.७८)",
-        "धातु 'पा' (pā - to drink) takes 'पिब्' आदेश: पिबति",
-    ),
-}
 
 # Phonetic/visual confusability classes used only to constrain which letter
 # substitutions the general spelling-candidate generator below will try --
@@ -104,6 +53,21 @@ SLP1_CONFUSABLE_GROUPS = [
     "bv",                                          # labial/labio-dental glide
     "mMn",                                         # anusvara vs. a written nasal consonant
 ]
+
+
+# Vowel grades used when a fusion is undone. The short member is preferred
+# when two readings differ only by length (विधि over विधी, अपि over आपि).
+_VOWEL_LENGTH = {
+    "a": "A", "A": "a",
+    "i": "I", "I": "i",
+    "u": "U", "U": "u",
+    "f": "F", "F": "f",
+    "x": "X", "X": "x",
+    "e": "E", "E": "e",
+    "o": "O", "O": "o",
+}
+_SHORT_VOWELS = frozenset("aiufxeo")
+_FUSION_VOWELS = "aAiIuUfFxXeEoO"
 
 
 def _confusable_letters(ch: str) -> set[str]:
@@ -288,6 +252,17 @@ class SanskritEngine:
         self._sandhi_checker = SandhiChecker(data_dir / "sandhi" / "rules.csv")
         self._verb_grammar = VerbGrammar(data_dir / "prakriya", kosha=self._kosha)
         self._karaka_engine = KarakaSyntaxEngine(self._verb_grammar)
+        self._segment_proposer = SegmentProposer()
+        self._scholar = ScholarProposer()
+        self._sandhi_inverse = self._build_sandhi_inverse()
+        self._recognized_cache: dict[str, bool] = {}
+
+    def start_scholar(self) -> None:
+        """Begin loading the scholar model. A check does not wait for this."""
+        self._scholar.start()
+
+    def scholar_status(self) -> str:
+        return self._scholar.status
 
     def _describe(self, entry) -> str:
         """User-friendly grammatical description of a kosha entry."""
@@ -399,6 +374,11 @@ class SanskritEngine:
                 continue
             rest = slp1_word[len(prefix):]
             if rest.endswith(("am", "aM")) and self._raw_check(rest)[0]:
+                # सुआगतम् is सु + आगतम् written without यण्. The members are
+                # real, but the join is स्वागतम्, so the written word is not
+                # the compound.
+                if not self._same_written_form(slp1_word, self._join_pieces([prefix, rest])):
+                    continue
                 return True
         return False
 
@@ -891,11 +871,22 @@ class SanskritEngine:
         if self._is_upasarga_compound(slp1_word) or self._is_avyayibhava_luk_form(slp1_word):
             return True, None, "अव्ययीभाव / उपसर्ग-समास (recognised from its members)", slp1_word, None, None
 
-        # Check for grammatical substitution suggestions (e.g. gamati -> gacCati)
-        if slp1_word in COMMON_GRAMMAR_SUGGESTIONS:
-            sug_slp1, sutra, exp = COMMON_GRAMMAR_SUGGESTIONS[slp1_word]
-            sug_deva = transliterate(sug_slp1, Scheme.Slp1, Scheme.Devanagari)
-            return False, None, exp, slp1_word, sug_deva, sutra
+        # A plain root plus an ordinary present ending (गमति) is not a finished
+        # form. Derive the dhātu; when vidyut returns exactly one आदेश form,
+        # the written word is incorrect and that form is the suggestion.
+        adesha = self._verb_grammar.correct_plain_present(slp1_word)
+        if adesha is not None:
+            sug_deva = transliterate(adesha.suggestion_slp1, Scheme.Slp1, Scheme.Devanagari)
+            root_deva = transliterate(adesha.root_slp1, Scheme.Slp1, Scheme.Devanagari)
+            return (
+                False,
+                None,
+                f"धातु '{root_deva}' written with the ordinary present ending. "
+                f"The derived form is {sug_deva}.",
+                slp1_word,
+                sug_deva,
+                adesha.sutra_label,
+            )
 
         # Everything below asserts a defect on the strength of the word not
         # being in the lexicon, so it is gated on that absence being
@@ -915,6 +906,12 @@ class SanskritEngine:
         # hands the word to `check_text`, which raises the ⚪ samāsa note.
         if (self._avyayibhava_ending_issue(slp1_word) or self._mahat_compound_issue(slp1_word)
                 or self._is_mahat_listing_compound(slp1_word)):
+            return False, None, None, slp1_word, None, None
+
+        # सुआगतम् is one deletion from the real word सुगतम्, but that deletion
+        # throws away the sandhi: सु + आगतम् joins as स्वागतम्. Leave it for
+        # the fusion note instead of asserting the unrelated spelling.
+        if self._missed_sandhi_joins_a_word(slp1_word):
             return False, None, None, slp1_word, None, None
 
         # Check for orthographic/spelling typing substitutions (e.g. viDyArTI -> vidyArTI)
@@ -1103,7 +1100,11 @@ class SanskritEngine:
                 t2.underlying_slp1,
             )
 
-            if junction.issue_detected and t1.status == "valid":
+            if junction.issue_detected and t1.status == "valid" and self._words_may_stay_unjoined(junction):
+                # एषा अस्माकं, पर्वतराजः हिमालयः, कावेरी इत्यादयः and अपि अस्माकं
+                # are correct as separate words. The joined spellings are optional.
+                pass
+            elif junction.issue_detected and t1.status == "valid":
                 # Writing padas unjoined across a word boundary is a legitimate
                 # editorial convention in Sanskrit (padapATha-style), not a
                 # defect in the word itself -- so this is offered at review
@@ -1171,4 +1172,490 @@ class SanskritEngine:
                     tok.rule = issue.rule_sutra
                     tok.karaka_issue = f"{issue.title}: {issue.description}"
 
+        self._propose_compound_splits(result)
+        self._apply_scholar(result)
         return result
+
+    @staticmethod
+    def _words_may_stay_unjoined(junction) -> bool:
+        """True when the only finding is that two printed words were not fused.
+
+        सवर्ण-दीर्घ, गुण, वृद्धि, यण् and विसर्ग before a voiced sound are
+        optional once the words are written apart. सः/एषः and a real पदान्त र्
+        are not in this list: those still name a different spelling of the
+        first word itself.
+        """
+        sutra = junction.rule_sutra or ""
+        return any(name in sutra for name in (
+            "हशि च",
+            "अतो रोरप्लुतादप्लुते",
+            "सवर्णे दीर्घः",
+            "आद्गुणः",
+            "वृद्धिरेचि",
+            "इको यणचि",
+        ))
+
+    def _apply_scholar(self, result: CheckResult) -> None:
+        """Let Qwen read the whole sentence.
+
+        A missing visarga becomes an error only when Qwen names that word, the
+        suggestion is the same word plus ः, and the lexicon has that form.
+        Anything else Qwen says stays a review note. A word that already has
+        an asserted suggestion, such as गमति, is left alone. If Qwen cannot
+        load, the sentence is unchanged.
+        """
+        findings = self._scholar.review(result.input_text)
+        if not findings:
+            return
+        for finding in findings:
+            word = str(finding.get("word") or "").strip()
+            suggestion = str(finding.get("suggestion") or "").strip()
+            severity = str(finding.get("severity") or "review")
+            reason = str(finding.get("reason") or "").strip()
+            for index, tok in enumerate(result.tokens):
+                if tok.text_deva != word:
+                    continue
+                # गमति already has a derived fix. A samāsa or sandhi note
+                # already explains the word. The scholar does not replace those.
+                if tok.suggestion and tok.severity == "error":
+                    continue
+                if tok.samasa_issue or tok.sandhi_issue:
+                    continue
+                nxt = result.tokens[index + 1].text_deva if index + 1 < len(result.tokens) else ""
+                if self._is_unjoined_sandhi_suggestion(word, suggestion, nxt):
+                    continue
+                if severity == "error" and self._is_restored_visarga(word, suggestion):
+                    tok.is_valid = False
+                    tok.status = "invalid"
+                    tok.severity = "error"
+                    tok.suggestion = suggestion
+                    tok.rule = "Qwen"
+                    tok.karaka_issue = f"Missing visarga → {suggestion}"
+                    if reason:
+                        tok.analysis = reason
+                    continue
+                if tok.status != "valid" and tok.severity == "error":
+                    continue
+                note = reason or f"Scholar review → {suggestion}"
+                tok.status = "invalid"
+                tok.severity = "review"
+                tok.suggestion = suggestion
+                tok.rule = "Qwen"
+                tok.karaka_issue = note
+
+    @staticmethod
+    def _is_unjoined_sandhi_suggestion(word: str, suggestion: str, nxt: str) -> bool:
+        """True when the scholar only wants two printed words fused.
+
+        नद्यः अपि and पर्वतराजः हिमालयः are already correct. एषा अस्माकं is not
+        repaired by writing एषास्माकम्.
+        """
+        if word.endswith("\u0903") and suggestion.startswith(word[:-1] + "\u094b"):
+            return True
+        tail = nxt[1:] if len(nxt) >= 3 else ""
+        return bool(tail) and tail in suggestion and suggestion != word
+
+    def _is_restored_visarga(self, word: str, suggestion: str) -> bool:
+        """True when the suggestion only puts a visarga on this printed word."""
+        if not word or suggestion != word + "\u0903":
+            return False
+        try:
+            slp1 = transliterate(suggestion, Scheme.Devanagari, Scheme.Slp1)
+        except Exception:
+            return False
+        return self._is_recognized(slp1)
+
+    def _propose_compound_splits(self, result: CheckResult) -> None:
+        """Review note for every unrecognized word that is two lexicon words fused together.
+
+        This runs on the whole text, not on a list of examples. A word that
+        already has an error or a suggestion — गमति, a spelling fix, a samāsa
+        rule — is left alone. The split may be a plain cut or a sandhi undo
+        from the same rule table the junction checker uses. If those pieces
+        join back to the written word, the fusion is correct and the word is
+        left unmarked. If they join as a different word, the fusion is
+        incorrect and that word is the suggestion, at review tier.
+        """
+        for tok in result.tokens:
+            if not (
+                tok.status == "invalid"
+                and tok.severity == "review"
+                and not tok.suggestion
+                and not tok.samasa_issue
+                and len(tok.text_slp1) >= 6
+            ):
+                continue
+            pieces = self._fusion_reading(tok.text_slp1)
+            if pieces is None:
+                continue
+            self._mark_fusion(tok, pieces[0], pieces[1])
+
+        if not self._segment_proposer.enabled:
+            return
+        targets = [
+            i for i, tok in enumerate(result.tokens)
+            if (
+                tok.status == "invalid"
+                and tok.severity == "review"
+                and not tok.suggestion
+                and not tok.samasa_issue
+                and len(tok.text_slp1) >= 6
+            )
+        ]
+        if not targets:
+            return
+        iast_words = [
+            transliterate(result.tokens[i].text_slp1, Scheme.Slp1, Scheme.Iast)
+            for i in targets
+        ]
+        splits = self._segment_proposer.split_words(iast_words)
+        for index, pieces_iast in zip(targets, splits):
+            tok = result.tokens[index]
+            if tok.status != "invalid" or tok.severity != "review" or tok.suggestion:
+                continue
+            accepted = self._accepted_split(pieces_iast)
+            if accepted is None:
+                continue
+            deva_pieces, slp_pieces = accepted
+            self._mark_fusion(tok, deva_pieces, slp_pieces)
+
+    def _build_sandhi_inverse(self) -> dict[str, list[tuple[str, str]]]:
+        """Map each sandhi result back to the endings that produce it.
+
+        A spaced result (यण् writes `y A`) is indexed with the space removed,
+        because a fusion is printed as one word. The two endings stay separate
+        so the underlying words can be rebuilt.
+        """
+        inverse: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for (first, second), result in self._sandhi_checker._rules.items():
+            surface = result.replace(" ", "")
+            if surface:
+                inverse[surface].append((first, second))
+        return dict(inverse)
+
+    def _recognized(self, slp1_word: str) -> bool:
+        cached = self._recognized_cache.get(slp1_word)
+        if cached is not None:
+            return cached
+        cached = len(slp1_word) >= 2 and self._is_recognized(slp1_word)
+        self._recognized_cache[slp1_word] = cached
+        return cached
+
+    def _fusion_reading(self, slp1_word: str) -> tuple[list[str], list[str]] | None:
+        """Two lexicon pieces for this written word, Devanagari then SLP1.
+
+        An exact reading explains the written string itself. When none does,
+        one vowel may be repaired inside one piece, and only if every such
+        repair joins as the same other word. That is what distinguishes
+        महोषिधिः (only महौषधिः) from a string that could be several compounds.
+        """
+        pairs = self._fusion_candidates(slp1_word)
+        chedaka = self._chedaka_pair(slp1_word)
+        if chedaka is not None and chedaka not in pairs:
+            pairs = [chedaka, *pairs]
+        chosen = self._choose_fusion(slp1_word, pairs, chedaka)
+        if chosen is None:
+            chosen = self._literal_three(slp1_word)
+        if chosen is None:
+            chosen = self._repair_fusion(slp1_word)
+        pieces = chosen
+        if pieces is None:
+            return None
+        cited = [self._cite_visarga(part) for part in pieces]
+        deva = [transliterate(part, Scheme.Slp1, Scheme.Devanagari) for part in cited]
+        return deva, cited
+
+    def _literal_three(self, slp1_word: str) -> tuple[str, str, str] | None:
+        """Three lexicon words written one after another.
+
+        प्रधानअमात्यपुत्रः is प्रधान + अमात्य + पुत्रः. A two-piece cut cannot
+        see it, and waiting on a model for that cut is what made the check
+        take a minute. Each piece is at least four letters.
+        """
+        best: tuple[str, str, str] | None = None
+        best_key = -1
+        n = len(slp1_word)
+        for i in range(4, n - 7):
+            left = slp1_word[:i]
+            if not self._recognized(left):
+                continue
+            for j in range(i + 4, n - 3):
+                mid = slp1_word[i:j]
+                right = slp1_word[j:]
+                if len(right) < 4:
+                    continue
+                if not self._recognized(mid) or not self._recognized(right):
+                    continue
+                key = min(len(left), len(mid), len(right))
+                if key > best_key:
+                    best_key = key
+                    best = (left, mid, right)
+        return best
+
+    def _chedaka_pair(self, slp1_word: str) -> tuple[str, str] | None:
+        """Chedaka's two-piece split, with a padānta -स् shown as visarga.
+
+        सु + आगतम् and नमः + ते come back this way. A final -स् is the
+        lexicon spelling of visarga, so नमस् is cited as नमः.
+        """
+        raw = self._chedaka.run(slp1_word)
+        if len(raw) != 2 or any(piece.data is None for piece in raw):
+            return None
+        pieces: list[str] = []
+        for piece in raw:
+            text = piece.text
+            if text.endswith("s"):
+                visarga = text[:-1] + "H"
+                if self._recognized(visarga):
+                    text = visarga
+            if len(text) < 2 or not self._recognized(text):
+                return None
+            pieces.append(text)
+        return pieces[0], pieces[1]
+
+    def _fusion_candidates(self, slp1_word: str) -> list[tuple[str, str]]:
+        found: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        n = len(slp1_word)
+        for cut in range(4, n - 3):
+            pair = (slp1_word[:cut], slp1_word[cut:])
+            if pair not in seen and self._recognized(pair[0]) and self._recognized(pair[1]):
+                seen.add(pair)
+                found.append(pair)
+        for start in range(n):
+            for length in range(1, 5):
+                if start + length > n:
+                    break
+                for ending, beginning in self._sandhi_inverse.get(slp1_word[start:start + length], ()):
+                    left = slp1_word[:start] + ending
+                    right = beginning + slp1_word[start + length:]
+                    pair = (left, right)
+                    if pair in seen or len(left) < 2 or len(right) < 2 or max(len(left), len(right)) < 4:
+                        continue
+                    if self._recognized(left) and self._recognized(right):
+                        seen.add(pair)
+                        found.append(pair)
+        return found
+
+    def _missed_sandhi_joins_a_word(self, slp1_word: str) -> bool:
+        """True when the word is two real words with the sandhi left unapplied,
+        and applying it produces another real word (सुआगतम् → स्वागतम्)."""
+        pairs = self._fusion_candidates(slp1_word)
+        chedaka = self._chedaka_pair(slp1_word)
+        if chedaka is not None and chedaka not in pairs:
+            pairs = [chedaka, *pairs]
+        chosen = self._choose_fusion(slp1_word, pairs, chedaka)
+        if chosen is None:
+            return False
+        if not self._same_written_form(slp1_word, chosen[0] + chosen[1]):
+            return False
+        joined = self._join_pieces([chosen[0], chosen[1]])
+        return not self._same_written_form(slp1_word, joined) and self._recognized(joined)
+
+    def _choose_fusion(
+        self,
+        slp1_word: str,
+        pairs: list[tuple[str, str]],
+        chedaka: tuple[str, str] | None = None,
+    ) -> tuple[str, str] | None:
+        pairs = [
+            pair for pair in pairs
+            if not self._spurious_visarga(pair[0], slp1_word)
+            and not self._invented_repha(pair[0], slp1_word)
+        ]
+        if not pairs:
+            return None
+        scored: list[tuple[str, str, bool, bool]] = []
+        for left, right in pairs:
+            joined = self._join_pieces([left, right])
+            matches = self._same_written_form(slp1_word, joined)
+            plain = self._same_written_form(slp1_word, left + right)
+            scored.append((left, right, matches, plain))
+        # The pieces were set side by side and a required sandhi change was
+        # skipped: नमःते, सुआगतम्, सूर्याउदयः. That reading wins over an undo
+        # that explains the same letters as some other compound.
+        missed = [item for item in scored if item[3] and not item[2]]
+        if missed:
+            bare = self._drop_lengthened([(item[0], item[1]) for item in missed])
+            bare.sort(key=lambda pair: (len(pair[0]), len(pair[1])))
+            return bare[-1]
+        if chedaka is not None:
+            for left, right, matches, plain in scored:
+                if (left, right) == chedaka and matches and not plain:
+                    return chedaka
+        matching = [item for item in scored if item[2]]
+        if not matching:
+            return None
+        plain_matches = [item for item in matching if item[3]]
+        pool = plain_matches or matching
+        bare = self._drop_lengthened([(item[0], item[1]) for item in pool])
+        bare.sort(key=lambda pair: (len(pair[0]), len(pair[1])))
+        return bare[-1]
+
+    def _cite_visarga(self, piece: str) -> str:
+        """Show padānta -स् as visarga: नमस् is the lexicon's spelling of नमः."""
+        if not piece.endswith("s"):
+            return piece
+        visarga = piece[:-1] + "H"
+        return visarga if self._recognized(visarga) else piece
+
+    def _invented_repha(self, piece: str, written: str) -> bool:
+        """A reconstructed -र् that the written word does not contain (नमर् + ते)."""
+        return piece.endswith("r") and not written.startswith(piece) and "r" not in written
+
+    def _repair_fusion(self, slp1_word: str) -> tuple[str, str] | None:
+        """One vowel repaired, and only when every repair joins as one word."""
+        found: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for index, letter in enumerate(slp1_word):
+            if letter not in _VOWEL_LENGTH:
+                continue
+            for surface in (letter, _VOWEL_LENGTH[letter]):
+                for ending, beginning in self._sandhi_inverse.get(surface, ()):
+                    left = slp1_word[:index] + ending
+                    right = beginning + slp1_word[index + 1:]
+                    if len(left) < 2 or len(right) < 2 or max(len(left), len(right)) < 4:
+                        continue
+                    for pair in self._vowel_repairs(left, right):
+                        if pair not in seen:
+                            seen.add(pair)
+                            found.append(pair)
+        if not found:
+            return None
+        joins: dict[str, list[tuple[str, str]]] = defaultdict(list)
+        for left, right in found:
+            joins[self._join_pieces([left, right])].append((left, right))
+        if len(joins) != 1:
+            return None
+        joined, pairs = next(iter(joins.items()))
+        if self._same_written_form(slp1_word, joined):
+            return None
+        return self._choose_fusion(joined, pairs)
+
+    def _vowel_repairs(self, left: str, right: str) -> list[tuple[str, str]]:
+        left_ok = self._recognized(left)
+        right_ok = self._recognized(right)
+        if left_ok and right_ok:
+            return [(left, right)]
+        if left_ok == right_ok:
+            return []
+        fixed = left if left_ok else right
+        broken = right if left_ok else left
+        repairs: list[tuple[str, str]] = []
+        for pos, letter in enumerate(broken):
+            if letter not in _VOWEL_LENGTH:
+                continue
+            for replacement in _FUSION_VOWELS:
+                if replacement == letter:
+                    continue
+                trial = broken[:pos] + replacement + broken[pos + 1:]
+                if not self._recognized(trial):
+                    continue
+                repairs.append((left, trial) if left_ok else (trial, right))
+        return repairs
+
+    def _spurious_visarga(self, piece: str, written: str) -> bool:
+        """An -स्/-ः glued on by undoing sandhi, where the written word has neither.
+
+        नमः is kept, because नमःते actually begins with it. गणिकास् is dropped,
+        because गणिकादुहितरम् does not.
+        """
+        if not piece.endswith(("s", "H")) or not self._recognized(piece[:-1]):
+            return False
+        stem = piece[:-1]
+        return not (
+            written.startswith(piece)
+            or written.startswith(stem + "s")
+            or written.startswith(stem + "H")
+        )
+
+    def _drop_lengthened(self, pairs: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        kept: list[tuple[str, str]] = []
+        for left, right in pairs:
+            longer = False
+            for other_left, other_right in pairs:
+                if right == other_right and self._is_lengthened(left, other_left):
+                    longer = True
+                    break
+                if left == other_left and self._is_lengthened(right, other_right):
+                    longer = True
+                    break
+            if not longer:
+                kept.append((left, right))
+        return kept or pairs
+
+    @staticmethod
+    def _is_lengthened(longer: str, shorter: str) -> bool:
+        if len(longer) != len(shorter):
+            return False
+        diffs = [(a, b) for a, b in zip(longer, shorter) if a != b]
+        if len(diffs) != 1:
+            return False
+        long_vowel, short_vowel = diffs[0]
+        return short_vowel in _SHORT_VOWELS and _VOWEL_LENGTH.get(short_vowel) == long_vowel
+
+    def _mark_fusion(self, tok: TokenResult, deva_pieces: list[str], slp_pieces: list[str]) -> None:
+        shown = " + ".join(deva_pieces)
+        joined = self._join_pieces(slp_pieces)
+        if self._same_written_form(tok.text_slp1, joined):
+            # नमस्ते, गणिकादुहितरम्, विध्याचरणम् are written correctly. A dotted
+            # underline would say the page is uncertain about a word that joins.
+            tok.status = "valid"
+            tok.severity = "error"
+            tok.is_valid = True
+            tok.suggestion = None
+            tok.samasa_issue = None
+            return
+        expected = transliterate(joined, Scheme.Slp1, Scheme.Devanagari)
+        tok.status = "samasa_error"
+        tok.severity = "review"
+        tok.suggestion = expected
+        tok.samasa_issue = (
+            f"Incorrectly fused. {shown} joins as {expected}, "
+            f"not as written. Offered for review, not reported as an error."
+        )
+
+    def _accepted_split(self, pieces_iast: list[str] | None) -> tuple[list[str], list[str]] | None:
+        if not pieces_iast or len(pieces_iast) < 2:
+            return None
+        deva_pieces: list[str] = []
+        slp_pieces: list[str] = []
+        for piece in pieces_iast:
+            try:
+                slp1 = transliterate(piece, Scheme.Iast, Scheme.Slp1)
+            except Exception:
+                return None
+            if len(slp1) < 2 or not self._is_recognized(slp1):
+                return None
+            slp_pieces.append(slp1)
+            deva_pieces.append(transliterate(slp1, Scheme.Slp1, Scheme.Devanagari))
+        return deva_pieces, slp_pieces
+
+    def _join_pieces(self, slp_pieces: list[str]) -> str:
+        """The form these pieces take when external sandhi is applied left to right.
+
+        A consonant boundary has no rule, so the pieces are simply written
+        together. A vowel boundary uses the sandhi table. A rule that keeps a
+        space still describes one written fusion once the space is removed.
+        """
+        current = slp_pieces[0]
+        for nxt in slp_pieces[1:]:
+            # The rule table is keyed on padānta -स्, while a cited word ends
+            # in visarga. नमः + ते is namas + te → नमस्ते (विसर्जनीयस्य सः).
+            probe = current[:-1] + "s" if current.endswith("H") else current
+            applied = self._sandhi_checker.apply_sandhi(probe, nxt)
+            if applied is None:
+                current = current + nxt
+            else:
+                current = applied[0].replace(" ", "")
+        return current
+
+    @staticmethod
+    def _same_written_form(written: str, joined: str) -> bool:
+        def norm(text: str) -> str:
+            if text.endswith("H"):
+                return text[:-1] + "s"
+            if text.endswith("M"):
+                return text[:-1] + "m"
+            return text
+        return norm(written) == norm(joined)

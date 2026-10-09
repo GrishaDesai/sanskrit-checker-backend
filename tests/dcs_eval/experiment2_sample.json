@@ -2565,6 +2565,7 @@
    "note": "'āviśan' -> 'āvighap' (edit distance 2); the engine's spelling corrector only tries single-edit candidates, so a 2+-edit typo is expected to be left unrecognised at review severity rather than asserted as an error.",
    "caught": false,
    "flagged_surfaces": [
+    "महान्",
     "स्वापेक्षया"
    ],
    "error_tokens": [
@@ -2573,9 +2574,22 @@
      "status": "invalid",
      "analysis": "Spelling: exactly one recognised form is a single letter away",
      "suggestion": "सापेक्षया"
+    },
+    {
+     "text": "महान्",
+     "status": "agreement_error",
+     "analysis": "PadaEntry.Subanta(pratipadika_entry=PratipadikaEntry.Basic(pratipadika=Pratipadika(text='mahat'), lingas=[Linga.Pum]), linga=Linga.Pum, vibhakti=Vibhakti.Prathama, vacana=Vacana.Eka)  (+16 other possible analyses)",
+     "suggestion": null
     }
    ],
-   "syntax_issues": []
+   "syntax_issues": [
+    {
+     "token_text": "महान्",
+     "issue_type": "agreement_error",
+     "title": "Gender Agreement Error (लिङ्ग-अन्वय-दोषः)",
+     "severity": "error"
+    }
+   ]
   },
   {
    "category": "multi_letter_typo",
@@ -2752,23 +2766,14 @@
    "expected_flagged_surface": "उशासत",
    "note": "'upāsate' -> 'uśāsata' (edit distance 2); the engine's spelling corrector only tries single-edit candidates, so a 2+-edit typo is expected to be left unrecognised at review severity rather than asserted as an error.",
    "caught": false,
-   "flagged_surfaces": [
-    "मां"
-   ],
-   "error_tokens": [
-    {
-     "text": "मां",
-     "status": "agreement_error",
-     "analysis": "PadaEntry.Subanta(pratipadika_entry=PratipadikaEntry.Basic(pratipadika=Pratipadika(text='mA', is_nyap=True), lingas=[Linga.Stri]), linga=Linga.Pum, vibhakti=Vibhakti.Dvitiya, vacana=Vacana.Eka)  (+89 other possible analyses)",
-     "suggestion": null
-    }
-   ],
+   "flagged_surfaces": [],
+   "error_tokens": [],
    "syntax_issues": [
     {
      "token_text": "मां",
      "issue_type": "agreement_error",
      "title": "Gender Agreement Error (लिङ्ग-अन्वय-दोषः)",
-     "severity": "error"
+     "severity": "review"
     }
    ]
   },

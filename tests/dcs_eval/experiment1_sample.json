@@ -4880,7 +4880,7 @@
      "token_text": "मृदा",
      "issue_type": "agreement_error",
      "title": "Gender Agreement Error (लिङ्ग-अन्वय-दोषः)",
-     "description": "'मृदा' (Pum/Stri) does not agree in liNga with 'लिप्तं' (Napumsaka).  The morphological analysis reports more than one possible reading for at least one of these words, so this is offered for review rather than reported as a confirmed error.",
+     "description": "'मृदा' (Pum/Stri) does not agree in liNga with 'लिप्तं' (Napumsaka).  A participle may function adverbially or in an absolute construction, so this is offered for review rather than reported as a confirmed error.",
      "suggested_text": null,
      "rule_sutra": "विशेषणं विशेष्येण बहुलम् (विशेषण-विशेष्य-लिङ्ग-अन्वयः)",
      "severity": "review"
@@ -7186,7 +7186,7 @@
      "token_text": "विकृत्या",
      "issue_type": "agreement_error",
      "title": "Gender Agreement Error (लिङ्ग-अन्वय-दोषः)",
-     "description": "'विकृत्या' (Pum/Stri) does not agree in liNga with 'विनिमित्तं' (Napumsaka).  The morphological analysis reports more than one possible reading for at least one of these words, so this is offered for review rather than reported as a confirmed error.",
+     "description": "'विकृत्या' (Pum/Stri) does not agree in liNga with 'विनिमित्तं' (Napumsaka).  A participle may function adverbially or in an absolute construction, so this is offered for review rather than reported as a confirmed error.",
      "suggested_text": null,
      "rule_sutra": "विशेषणं विशेष्येण बहुलम् (विशेषण-विशेष्य-लिङ्ग-अन्वयः)",
      "severity": "review"

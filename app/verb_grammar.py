@@ -63,6 +63,73 @@ INDEXED_PARADIGMS: list[tuple] = [
     (Lakara.Lan, Prayoga.Kartari),
 ]
 
+# Ordinary लट् endings, including the शप् vowel, longest first.
+# A writer who adds one of these to the plain root — गम् + अति = गमति — has
+# skipped a root आदेश. The result suffix is what the *derived* word must end
+# in, so an उभयपदिन् root's परस्मैपद and आत्मनेपद answers can be told apart.
+_LAT_ENDINGS: tuple[tuple[str, Purusha, Vacana, str], ...] = (
+    ("anti", Purusha.Prathama, Vacana.Bahu, "anti"),
+    ("ataH", Purusha.Prathama, Vacana.Dvi, "taH"),
+    ("aTaH", Purusha.Madhyama, Vacana.Dvi, "TaH"),
+    ("Avahe", Purusha.Uttama, Vacana.Dvi, "vahe"),
+    ("Amahe", Purusha.Uttama, Vacana.Bahu, "mahe"),
+    ("AvaH", Purusha.Uttama, Vacana.Dvi, "vaH"),
+    ("AmaH", Purusha.Uttama, Vacana.Bahu, "maH"),
+    ("ante", Purusha.Prathama, Vacana.Bahu, "ante"),
+    ("aDve", Purusha.Madhyama, Vacana.Bahu, "Dve"),
+    ("ati", Purusha.Prathama, Vacana.Eka, "ti"),
+    ("asi", Purusha.Madhyama, Vacana.Eka, "si"),
+    ("ate", Purusha.Prathama, Vacana.Eka, "te"),
+    ("ase", Purusha.Madhyama, Vacana.Eka, "se"),
+    ("aTa", Purusha.Madhyama, Vacana.Bahu, "Ta"),
+    ("Ami", Purusha.Uttama, Vacana.Eka, "mi"),
+)
+
+# Savarṇa-dīrgha class of the simple vowels. आ + अ merges to आ, which is why
+# स्था + अति is written स्थाति. Vowels of different classes are not merged.
+_SAVARNA_LONG: dict[str, str] = {
+    "a": "A", "A": "A",
+    "i": "I", "I": "I",
+    "u": "U", "U": "U",
+    "f": "F", "F": "F",
+    "x": "X", "X": "X",
+}
+
+# The two आदेश sūtras this correction is allowed to cite. The number comes
+# from the derivation trace; the name is the sūtra's own text.
+_ADESHA_SUTRAS: dict[str, str] = {
+    "7.3.77": "इषुगमियमां छः (७.३.७७)",
+    "7.3.78": "पाघ्राध्मास्थाम्नादाण्दृश्यर्तिसर्तिशदसदां पिबजिघ्रधमतिष्ठमनयच्छपश्यर्च्छधौशीयसीदाः (७.३.७८)",
+}
+
+
+def _naive_present(root: str, ending: str) -> str:
+    """The root written with an ordinary present ending, savarṇa-dīrgha applied."""
+    if root and ending and root[-1] in _SAVARNA_LONG and ending[0] in _SAVARNA_LONG:
+        if _SAVARNA_LONG[root[-1]] == _SAVARNA_LONG[ending[0]]:
+            return root[:-1] + _SAVARNA_LONG[root[-1]] + ending[1:]
+    return root + ending
+
+
+def _result_suffix_ok(text: str, suffix: str) -> bool:
+    """True when `text` ends in `suffix` and not in a longer ending that merely contains it."""
+    if not text.endswith(suffix):
+        return False
+    for _, _, _, longer in _LAT_ENDINGS:
+        if longer != suffix and longer.endswith(suffix) and text.endswith(longer):
+            return False
+    return True
+
+
+@dataclass(frozen=True)
+class AdeshaCorrection:
+    """A written present whose root आदेश vidyut can derive exactly once."""
+
+    suggestion_slp1: str
+    sutra_code: str
+    sutra_label: str
+    root_slp1: str
+
 
 @dataclass(frozen=True)
 class VerbForm:
@@ -84,9 +151,11 @@ class VerbGrammar:
         self._entries = {e.code: e for e in data.load_dhatu_entries()}
         self._by_surface: dict[str, list[VerbForm]] = {}
         self._clean_roots: dict[str, str] = {}
+        self._plain_present: dict[str, list[tuple]] = {}
         if kosha is not None:
             self._load_clean_roots(kosha)
         self._build_index()
+        self._build_plain_present_index()
 
     def _load_clean_roots(self, kosha) -> None:
         """Map each Dhatupatha aupadeshika to its plain-text root.
@@ -161,6 +230,71 @@ class VerbGrammar:
         if entry is None:
             return set()
         return self._derive(entry.dhatu, purusha, vacana, lakara, prayoga)
+
+    def _build_plain_present_index(self) -> None:
+        """Map root + ordinary ending (गमति) to the dhātu that would produce it.
+
+        No derivation happens here. The index only records which dhātu a
+        plainly-built present could belong to; `correct_plain_present` derives
+        those candidates when a word has already failed recognition.
+        """
+        for code, entry in self._entries.items():
+            root = self._clean_roots.get(entry.dhatu.aupadeshika)
+            if not root:
+                continue
+            for ending, purusha, vacana, result_suffix in _LAT_ENDINGS:
+                surface = _naive_present(root, ending)
+                self._plain_present.setdefault(surface, []).append(
+                    (code, purusha, vacana, result_suffix, root)
+                )
+
+    def correct_plain_present(self, surface_slp1: str) -> AdeshaCorrection | None:
+        """The single derived replacement for a root written with a plain ending.
+
+        Returns nothing when the surface is already a real derived verb, when
+        no candidate undergoes ७.३.७७ or ७.३.७८, or when more than one
+        replacement form, sūtra, or root would have to be chosen. The caller
+        marks the written word incorrect and shows the replacement as a
+        suggestion; the written word is not rewritten.
+        """
+        if self.lookup(surface_slp1):
+            return None
+        winners: dict[str, set[tuple[str, str]]] = {}
+        for code, purusha, vacana, result_suffix, root in self._plain_present.get(surface_slp1, ()):
+            entry = self._entries.get(code)
+            if entry is None:
+                continue
+            try:
+                tin = Pada.Tinanta(entry.dhatu, Prayoga.Kartari, Lakara.Lat, purusha, vacana)
+                results = self._vyakarana.derive(tin)
+            except Exception:
+                continue
+            for result in results:
+                if result.text == surface_slp1 or not _result_suffix_ok(result.text, result_suffix):
+                    continue
+                codes = {
+                    step.code
+                    for step in result.history
+                    if getattr(step, "code", None) in _ADESHA_SUTRAS
+                }
+                if len(codes) != 1:
+                    continue
+                sutra = next(iter(codes))
+                winners.setdefault(result.text, set()).add((sutra, root))
+        if len(winners) != 1:
+            return None
+        suggestion, pairs = next(iter(winners.items()))
+        sutras = {sutra for sutra, _ in pairs}
+        roots = {root for _, root in pairs}
+        if len(sutras) != 1 or len(roots) != 1:
+            return None
+        sutra = next(iter(sutras))
+        return AdeshaCorrection(
+            suggestion_slp1=suggestion,
+            sutra_code=sutra,
+            sutra_label=_ADESHA_SUTRAS[sutra],
+            root_slp1=next(iter(roots)),
+        )
 
     def root_matches(self, dhatu_code: str, hint_slp1: str) -> bool:
         """True if a plain-text root hint (e.g. 'gam', 'dA') plausibly names this dhatu.

@@ -348,8 +348,9 @@ class KarakaSyntaxEngine:
         # H/m/M: masc./fem. visarga or neuter anusvara endings. A/I: feminine
         # A-stem and I-stem nominatives (बालिका, सुन्दरी, नदी, ...), which
         # never take a visarga at all, so their bare ending is already a
-        # genuine case marker, not a stem fragment.
-        if not tok.text_slp1.endswith(("H", "m", "M", "A", "I")):
+        # genuine case marker, not a stem fragment.  n: masculine शतृ
+        # प्रथमा-एकवचन (पठन्, गच्छन्, …) -- the bare -n is the case marker.
+        if not tok.text_slp1.endswith(("H", "m", "M", "A", "I", "n")):
             return set()
         prathama_entries = [e for e in tok.nominal_entries if e.vibhakti == Vibhakti.Prathama]
         if not prathama_entries:
@@ -647,11 +648,24 @@ class KarakaSyntaxEngine:
                 and self._has_basic_prathama_reading(t)
             ):
                 continue
+            # A Kṛdanta Subanta analysis string can contain "Lakara" (e.g.
+            # PadaEntry.Subanta(..., lakara=Lakara.Lat)), which the old check
+            # mis-classified as a finite verb.  The safe discriminator is the
+            # Kosha itself: a token is a finite-verb candidate only if it has
+            # at least one Tinanta entry in the Kosha, regardless of what the
+            # analysis string says.
+            has_tinanta_in_kosha = False
+            _lookup = getattr(t, "kosha_lookup", None)
+            if _lookup:
+                _entries = _lookup(t.text_slp1)
+                has_tinanta_in_kosha = any(
+                    type(e).__name__.endswith("Tinanta") for e in _entries
+                )
             if (
                 t.verb_readings
                 or "Tinanta" in analysis_str
                 or "तिङन्त" in analysis_str
-                or "Lakara" in analysis_str
+                or has_tinanta_in_kosha
                 or t_slp1 in ["paWati", "gacCati", "pibati", "rakzati", "KAdati", "paSyati", "paWanti", "gacCanti", "pibanti", "rakzanti", "paWasi", "gacCasi", "paWAmi", "gacCAmi"]
             ):
                 verb_indices.append(i)
@@ -880,11 +894,38 @@ class KarakaSyntaxEngine:
                 if a_vacana is not None and b_vacana is not None and a_vacana != b_vacana:
                     continue
 
-                # Where the analysis itself was unsure of the liṅga, the clash
-                # is offered, not asserted.
-                severity = ("review"
-                            if (a_linga_amb or b_linga_amb or a_vacana_amb or b_vacana_amb)
-                            else "error")
+                # A participle can serve as an adverbial modifier or head an
+                # absolute construction (e.g. बालिका पठन् अस्ति is ambiguous:
+                # पठन् may agree with बालिका OR be used adverbially).  Form
+                # alone cannot resolve the ambiguity, so any clash that
+                # involves a participle is offered for review, never asserted
+                # as a confirmed error.  The predicate uses _top_rank_prathama
+                # (Basic-preferred ranking) so genuine nouns with both Basic
+                # and Krdanta readings are not mis-classified as participles.
+                def _is_participle(tok):
+                    top = self._top_rank_prathama(tok)
+                    return (
+                        bool(top)
+                        and type(top[0].pratipadika_entry).__name__.endswith("Krdanta")
+                    )
+
+                participle_clash = _is_participle(a) or _is_participle(b)
+                ambiguous_analysis = (a_linga_amb or b_linga_amb or a_vacana_amb or b_vacana_amb)
+                severity = "review" if (participle_clash or ambiguous_analysis) else "error"
+
+                hedge = ""
+                if participle_clash:
+                    hedge = (
+                        "  A participle may function adverbially or in an absolute "
+                        "construction, so this is offered for review rather than "
+                        "reported as a confirmed error."
+                    )
+                elif ambiguous_analysis:
+                    hedge = (
+                        "  The morphological analysis reports more than one possible "
+                        "reading for at least one of these words, so this is offered "
+                        "for review rather than reported as a confirmed error."
+                    )
 
                 issues.append(
                     SyntaxIssue(
@@ -895,10 +936,7 @@ class KarakaSyntaxEngine:
                         description=(
                             f"'{a.text_deva}' ({'/'.join(sorted(a_lingas))}) does not agree in "
                             f"liNga with '{b.text_deva}' ({'/'.join(sorted(b_lingas))})."
-                            + ("  The morphological analysis reports more than one possible "
-                               "reading for at least one of these words, so this is offered "
-                               "for review rather than reported as a confirmed error."
-                               if severity == "review" else "")
+                            + hedge
                         ),
                         suggested_text=None,
                         rule_sutra="विशेषणं विशेष्येण बहुलम् (विशेषण-विशेष्य-लिङ्ग-अन्वयः)",

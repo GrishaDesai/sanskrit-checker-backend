@@ -1,10 +1,32 @@
 import os
 from pathlib import Path
 
+
+def _load_local_env() -> None:
+    """Read sanskrit-checker-backend/.env into the process.
+
+    An existing environment variable wins, so a shell can still override it.
+    """
+    env_file = Path(__file__).resolve().parents[1] / ".env"
+    if not env_file.is_file():
+        return
+    for raw in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        if key and key not in os.environ:
+            os.environ[key] = value.strip().strip('"').strip("'")
+
+
+_load_local_env()
+
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.sanskrit_engine import SanskritEngine
+from app.segment_proposer import segmenter_requested
 from app.schemas import (
     CheckRequest,
     CheckResponse,
@@ -35,11 +57,17 @@ engine: SanskritEngine | None = None
 def load_engine():
     global engine
     engine = SanskritEngine(VIDYUT_DATA_DIR)
+    engine.start_scholar()
 
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "engine_loaded": engine is not None}
+    return {
+        "status": "ok",
+        "engine_loaded": engine is not None,
+        "segmenter": segmenter_requested(),
+        "scholar": engine.scholar_status() if engine is not None else "off",
+    }
 
 
 @app.post("/api/check", response_model=CheckResponse)

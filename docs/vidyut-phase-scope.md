@@ -220,6 +220,10 @@ widening it needs its own measure-and-revert cycle rather than being appended
 to a closing pass. The second cause is real morphological syncretism and is not
 fixable by widening anything. **Deferred, with a named starting point.**
 
+**Status update 2026-09-24.** Shape 2 (participle) is closed — §13. Shape 1 (bare
+nominal apposition, gold 5-48 / 5-51) was diagnosed and closed as measured — §14: the
+gap is missing gender information in the Kosha, not a defect in the check.
+
 ### 4.5 `eka` is not सर्वादि — an upstream library defect
 
 **Triggers.** एकस्मिन्, एकस्मै, एकस्मात्, and feminine एकस्यै / एकस्याः /
@@ -1257,6 +1261,59 @@ list of 14 roots. A neuter subject with a transitive verb outside that list
 still draws the 🔴 — the failure mode is a false assertion, not a miss, so the
 list is the next thing to widen if this recurs on real text.
 
+## 11. Subject-in-instrumental: measured and closed (2026-09-17)
+
+The largest single hole in the error suite — `subject_wrong_case_instrumental`,
+**0 of 80 caught** — was measured before any rule was written (the step-1
+discipline of §10). It is not closable by a form-based rule on this
+infrastructure. Nothing was built.
+
+**What the engine sees on the 80 sentences.**
+
+| | Count |
+|---|---|
+| has a recognised finite verb | 12 (15%) |
+| …and it is लट्-कर्तरि | 11 (14%) |
+| the corrupted word is recognised | 79 (99%) |
+| …and has an Instrumental reading | 79 (99%) |
+| **some other word has a Nominative reading** | **73 (91%)** |
+| no nominative anywhere in the sentence | 7 (9%) |
+
+Two facts kill the obvious gate ("an active verb, an instrumental, and no
+nominative candidate"):
+
+- **85% of these sentences have no recognised finite verb.** Many are nominal
+  sentences with no verb at all — `तेन सूक्ष्मं शरीरं धर्माधर्मसंयुक्तम्` — and
+  the rest use lakāras outside VerbGrammar's index.
+- **91% still contain a nominative candidate**, because neuter प्रथमा and
+  द्वितीया coincide: in that same sentence `सूक्ष्मं` and `शरीरं` both read as
+  nominatives. The wrongly-cased word is not the sentence's only subject
+  candidate; it is an *extra* oblique with no role, which is a much harder
+  thing to notice.
+
+**Measured results.**
+
+| Rule | Errors caught (of 80) | False fires on 260 correct sentences |
+|---|---|---|
+| active verb + instrumental + no nominative at all | **0** | 1 |
+| active verb + instrumental + no nominative agreeing with the verb's vacana | **1** | 3 |
+
+The weaker variant fires more often on correct text than on errors
+(`लेखाभिर् ... पश्यति`, `शाकल्यस्य मतेन`, `नरा ... पश्यन्ति` are all correct).
+Under the precision mandate that disqualifies it at any tier.
+
+**Why this is the same wall as §4.11.** Deciding that an instrumental has no
+licence means knowing every role an instrumental *can* carry — instrument,
+agent of a passive, accompaniment, cause, measure, comparison — which is a
+dependency question, and the parser was closed on measurement (subject
+precision ceiling 33.7% with gold tags). Widening the verb index does not help
+either: it would raise the 15% verb-coverage figure but not the 91%
+nominative-candidate figure, which is what actually blocks the gate.
+
+**Consequence for the error suite.** The 7.3% overall recall figure should be
+read as: 13% on typos, ~2% on kāraka roles, and the kāraka part is not
+addressable without a parser. Recall improvements have to come from elsewhere.
+
 ---
 
 # Appendix — defect-round history
@@ -1615,3 +1672,190 @@ All 7 are liṅga-agreement observations, none carrying a suggested correction:
 for the right reason — each rests on a morphological analysis that offers more
 than one reading — and they are the residue §4 describes rather than a new
 defect class.
+
+---
+
+## §13 Participle Linga Agreement (§4.4 shape 2 closed — 2026-09-20)
+
+### 13.1 Defect
+
+`balika paThan asti.` had a genuine gender clash (`balika` Stri, `paThan` Pum Satr)
+but the engine was silent. Two independent blockers suppressed it.
+
+---
+
+### 13.2 Blocker 1 — _prathama_lingas ending guard
+
+`_prathama_lingas` (line 352, `karaka_syntax.py`) accepted only tokens ending in
+H, m, M, A, I (SLP1). `paThan` ends in `n` -- returned empty set --
+the pair was never even tested for agreement.
+
+**Fix:** Widen the accepted endings to include `"n"`.
+The `-n` SLP1 ending is the masculine Satr Prathama-Ekavacana case marker (Devanagari
+`-na`). The corpus scan found only 8 distinct such words in 1,617 tokens, so
+the guard widening is low-risk.
+
+---
+
+### 13.3 Blocker 2 — false verb classification of `paThan`
+
+Even after fixing Blocker 1, the agreement check never ran because `paThan` was
+classified as the sentence's action verb by the verb-candidate loop.
+
+**Root cause.** The loop condition `"Lakara" in analysis_str` (line 654) was
+meant to catch finite-verb tokens whose Tinanta classification was carried in the
+analysis string. It fired on Krdanta Subanta strings too (e.g.
+`PadaEntry.Subanta(..., lakara=Lakara.Lat)`), so `paThan` entered `verb_indices`.
+
+The disambiguation step at lines 682-686 then removed tokens with a Basic
+Pratipadika reading (i.e. `asti`, which has a
+`PyPratipadikaEntry_Basic napuMsaka praTamA eka`), leaving `paThan` as the sole
+"unambiguous" verb candidate. With `has_action_verb = True` the engine skipped
+Section 5 (gender agreement) entirely.
+
+**Why the naive fix (`"Subanta" not in analysis_str`) was rejected.**
+Measuring the 19 DCS + 9 Gold sentences that relied on the `"Lakara"` substring
+showed that real finite verbs such as `vakSyati`, `SikSayati`, `AgacCati`,
+`saMsmarati`, `praviSanti`, `kariSyanti` also had `"Subanta"` in their analysis
+strings; excluding them would have stripped those verbs from `verb_indices` and
+introduced new syntax errors.
+
+**Adopted fix: Tinanta-in-Kosha discriminator.**
+Replace `"Lakara" in analysis_str` with a direct Kosha query: a token is a
+finite-verb candidate only if `token.kosha_lookup(token.text_slp1)` returns at
+least one `PyPadaEntry_Tinanta` entry.
+
+All 19 DCS and 9 Gold affected sentences verified individually -- zero new false
+positives.
+
+---
+
+### 13.4 Participle severity cap (review)
+
+A present-participle (Satr/Sanac) can function adverbially or head an
+absolute construction. Form alone cannot confirm the participle is attributive.
+Therefore any gender clash involving a participle (either member of the pair) is
+reported at `review` severity, never `error`.
+
+The predicate `_is_participle(tok)` (inlined in Section 5) uses
+`_top_rank_prathama` (Basic-preferred ranking): if the top-ranked Prathama entry
+is a Krdanta pratipadika and not a Basic one, the token is a participle. This
+correctly identifies both `-na` (Pum Satr) and `-nti` (Stri Satr) forms without
+mis-classifying nouns that happen to share a Krdanta homograph.
+
+The hedge text in the finding description specifically names participle ambiguity
+rather than the generic "more than one morphological reading" text (which is
+reserved for `linga_ambiguous` cases).
+
+Gold case 17-164 (`balika paThan asti.`, `verdict: "correct"`) is a regression
+guard confirming no `error`-tier flag is raised. It continues to pass.
+
+---
+
+### 13.5 New gold set
+
+`tests/gold/participle.json` -- 6 cases (in-scope), separate from the main 139/155
+number so that future participle improvements are tracked without disturbing the
+historical comparison baseline.
+
+| id | input | expected | rationale |
+|---|---|---|---|
+| P401-01 | balika paThan asti | review | Stri subject, Pum participle |
+| P401-02 | balakah paThnti asti | review | Pum subject, Stri participle |
+| P401-03 | sa paThan asti | review | Stri pronoun, Pum participle |
+| P401-04 | balakah paThan asti | correct | Pum subject, Pum participle -- no clash |
+| P401-05 | balika paThnti asti | correct | Stri subject, Stri participle -- no clash |
+| P401-06 | sa paThnti asti | correct | Stri pronoun, Stri participle -- no clash |
+
+---
+
+### 13.6 Gate snapshot (all held)
+
+| Gate | Before | After |
+|---|---|---|
+| Main Gold | 139/155 | **139/155** |
+| Samasa Gold | 57/57 | **57/57** |
+| Sandhi Gold | 20/20 | **20/20** |
+| Exp 1 FP | 17/260 | **17/260** |
+| Exp 2 Recall | 15/206 | **15/206** |
+| Participle Gold | (new) | **6/6** |
+
+---
+
+### 13.7 Out of scope
+
+- **Neuter -t participles** (`paThat`) -- riskier because the same ending covers
+  many non-participial forms. Left to a future round with its own measure-and-revert
+  cycle.
+- **kanya / mahila / lata** -- Kosha returns multiple linga readings for these
+  A-stems (both Stri and Pum homographs), so `_prathama_lingas` returns
+  `{Stri, Pum}` and the intersection with the participle's Pum set is
+  non-empty -- no clash reported. A future entry in the supplemental lexicon could
+  pin these to Stri.
+
+---
+
+## §14 Gender apposition with ī-stems: diagnosed and closed as measured (2026-09-24)
+
+Gold 5-48 (`सुन्दरी बालकः।`) and 5-51 (`एषः नदी।`) are the second shape listed in §4.4.
+They were expected to be a cheap fix, because the mirror image `सुन्दरः बालिका।` is
+caught at 🔴. **The read-only diagnosis showed they are not a defect.** Nothing was
+built.
+
+### 14.1 What the engine sees
+
+Top-rank Prathama readings, read from the Kosha with `_top_rank_prathama`:
+
+| Word | Genders offered at top rank | Source |
+|---|---|---|
+| `सुन्दरी` | Pum, Stri, Napumsaka | the stem `सुन्दरी` listed in all three genders, plus Stri readings of `सुन्दर` |
+| `नदी` | Pum, Stri, Napumsaka | the stem `नदी` (and `नदि`) listed in all three genders |
+| `बालकः` | Pum | unambiguous |
+| `बालिका` | Stri | a supplemental-lexicon entry that is feminine-only |
+
+The gender check flags a clash only when the two words' liṅga sets are **disjoint**
+(`karaka_syntax.py`, the `a_lingas & b_lingas` test). `सुन्दरी` and `नदी` offer all three
+genders, so their sets intersect any partner's and the check correctly stays silent.
+That intersection design is deliberate and safe: it can suppress a finding but never
+manufacture one (see the `_prathama_lingas` comment and the बाला case).
+
+### 14.2 Why the mirror image is caught
+
+`सुन्दरः बालिका` fires only because `बालिका` is a feminine-only supplemental-lexicon entry
+and `सुन्दरः` is an unambiguous masculine. The asymmetry comes from which words carry
+unambiguous gender, not from the check treating the two directions differently.
+
+### 14.3 Why it cannot be closed with rules
+
+The Kosha does not record that `नदी` is feminine-only, and real Sanskrit has masculine
+ī-stems (`ग्रामणी`, `सेनानी`), so the masculine reading cannot be ruled out from form.
+Asserting a clash would mean guessing the writer's intended gender, which the precision
+mandate forbids. `एषः नदी` cannot even reach ⚪, for the same reason: its noun offers
+every gender.
+
+### 14.4 Decision
+
+- Gold 5-48 and 5-51 relabelled `in_scope: false` (known-gap), with the reason in each
+  case's `note`. The main in-scope figure moves from 139/155 to **139/153** with no change
+  in behaviour: this is a denominator change, not an improvement.
+- **Not built:** a list of feminine-only ī-stems. It would make these two cases pass but
+  would fix the test cases rather than the class of error, and its coverage would be a
+  few dozen words.
+
+### 14.5 What would reopen it
+
+New evidence only, never a re-attempt of the same rule:
+
+1. a gender lexicon (any source stating that `नदी` is feminine-only);
+2. the LLM phase — a language model already knows `नदी` is feminine, so 5-48 and 5-51 are
+   named targets for that experiment, to be caught at ⚪ if at all;
+3. real manuscripts showing these errors often enough that a curated feminine-only list
+   earns its narrow coverage.
+
+### 14.6 Housekeeping note
+
+`scripts/build_gold_dataset.py` no longer reproduces `tests/gold/dataset.json`: sections
+15–18 were added to the JSON directly and are not in the builder. **Do not re-run the
+builder** — it would silently delete those sections. The two relabelled cases were edited
+in both files so they stay consistent.
+

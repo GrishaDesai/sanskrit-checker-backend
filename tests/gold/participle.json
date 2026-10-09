@@ -1,0 +1,89 @@
+{
+ "_comment": "Participle liNga-agreement regressions (§4.4). Both blockers fixed 2026-09-20; see docs/vidyut-phase-scope.md §13.",
+ "cases": [
+  {
+   "id": "P401-01",
+   "section": 401,
+   "section_name": "Masculine present-participle (शतृ -न्) clashes with feminine subject",
+   "category": "Pum participle with Stri subject",
+   "input": "बालिका पठन् अस्ति।",
+   "correct": "बालिका पठन्ती अस्ति।",
+   "verdict": "review",
+   "in_scope": true,
+   "expected_error_surface": "बालिका",
+   "expected_split": null,
+   "note": "बालिका is Stri; पठन् is Pum शतृ. Clash is real but review because the participle may be adverbial.",
+   "expected_status": "agreement_error"
+  },
+  {
+   "id": "P401-02",
+   "section": 401,
+   "section_name": "Feminine present-participle (शतृ -न्ती) clashes with masculine subject",
+   "category": "Stri participle with Pum subject",
+   "input": "बालकः पठन्ती अस्ति।",
+   "correct": "बालकः पठन् अस्ति।",
+   "verdict": "review",
+   "in_scope": true,
+   "expected_error_surface": "बालकः",
+   "expected_split": null,
+   "note": "बालकः is Pum; पठन्ती is Stri शतृ. Same asymmetry, opposite gender.",
+   "expected_status": "agreement_error"
+  },
+  {
+   "id": "P401-03",
+   "section": 401,
+   "section_name": "Masculine present-participle clashes with Stri pronoun subject",
+   "category": "Pum participle with Stri pronoun",
+   "input": "सा पठन् अस्ति।",
+   "correct": "सा पठन्ती अस्ति।",
+   "verdict": "review",
+   "in_scope": true,
+   "expected_error_surface": "सा",
+   "expected_split": null,
+   "note": "सा is an unambiguous Stri pronoun. Pronoun path must also reach the participle cap.",
+   "expected_status": "agreement_error"
+  },
+  {
+   "id": "P401-04",
+   "section": 401,
+   "section_name": "Masculine subject with masculine present-participle — correct",
+   "category": "Pum participle with Pum subject (control)",
+   "input": "बालकः पठन् अस्ति।",
+   "correct": "बालकः पठन् अस्ति।",
+   "verdict": "correct",
+   "in_scope": true,
+   "expected_error_surface": null,
+   "expected_split": null,
+   "note": "बालकः is Pum; पठन् is Pum शतृ. No clash. Engine must stay silent.",
+   "expected_status": null
+  },
+  {
+   "id": "P401-05",
+   "section": 401,
+   "section_name": "Feminine subject with feminine present-participle — correct",
+   "category": "Stri participle with Stri subject (control)",
+   "input": "बालिका पठन्ती अस्ति।",
+   "correct": "बालिका पठन्ती अस्ति।",
+   "verdict": "correct",
+   "in_scope": true,
+   "expected_error_surface": null,
+   "expected_split": null,
+   "note": "बालिका is Stri; पठन्ती is Stri शतृ. No clash. Engine must stay silent.",
+   "expected_status": null
+  },
+  {
+   "id": "P401-06",
+   "section": 401,
+   "section_name": "Stri pronoun with Stri participle — correct",
+   "category": "Stri participle with Stri pronoun (control)",
+   "input": "सा पठन्ती अस्ति।",
+   "correct": "सा पठन्ती अस्ति।",
+   "verdict": "correct",
+   "in_scope": true,
+   "expected_error_surface": null,
+   "expected_split": null,
+   "note": "सा is Stri; पठन्ती is Stri शतृ. No clash. Engine must stay silent.",
+   "expected_status": null
+  }
+ ]
+}

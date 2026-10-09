@@ -620,10 +620,10 @@
       "input": "सुन्दरी बालकः।",
       "correct": "सुन्दरः बालकः।",
       "verdict": "error",
-      "in_scope": true,
+      "in_scope": false,
       "expected_error_surface": "सुन्दरी",
       "expected_split": null,
-      "note": ""
+      "note": "Not decidable from form: vidyut lists the ī-stems सुन्दरी / नदी in all three genders, so their liṅga set overlaps any partner's and the (deliberately safe) intersection test never fires. Needs a gender lexicon or an LLM prior. Relabelled known-gap 2026-09-24; see docs/vidyut-phase-scope.md §14."
     },
     {
       "id": "5-49",
@@ -659,10 +659,10 @@
       "input": "एषः नदी।",
       "correct": "एषा नदी।",
       "verdict": "error",
-      "in_scope": true,
+      "in_scope": false,
       "expected_error_surface": "एषः",
       "expected_split": null,
-      "note": ""
+      "note": "Not decidable from form: vidyut lists the ī-stems सुन्दरी / नदी in all three genders, so their liṅga set overlaps any partner's and the (deliberately safe) intersection test never fires. Needs a gender lexicon or an LLM prior. Relabelled known-gap 2026-09-24; see docs/vidyut-phase-scope.md §14."
     },
     {
       "id": "5-52",

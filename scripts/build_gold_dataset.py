@@ -113,10 +113,12 @@ add("4-46", 4, S4, "Person", "ते पठथ।", "ते पठन्ति�
 
 S5 = "5. Gender / लिङ्ग Errors"
 add("5-47", 5, S5, "Gender agreement", "सुन्दरः बालिका।", "सुन्दरी बालिका।", "error", True, "सुन्दरः")
-add("5-48", 5, S5, "Gender agreement", "सुन्दरी बालकः।", "सुन्दरः बालकः।", "error", True, "सुन्दरी")
+add("5-48", 5, S5, "Gender agreement", "सुन्दरी बालकः।", "सुन्दरः बालकः।", "error", False, "सुन्दरी",
+    note="Not decidable from form: vidyut lists the ī-stems सुन्दरी / नदी in all three genders, so their liṅga set overlaps any partner's and the (deliberately safe) intersection test never fires. Needs a gender lexicon or an LLM prior. Relabelled known-gap 2026-09-24; see docs/vidyut-phase-scope.md §14.")
 add("5-49", 5, S5, "Pronoun gender", "सः बालिका अस्ति।", "सा बालिका अस्ति।", "error", True, "सः")
 add("5-50", 5, S5, "Pronoun gender", "सा बालकः अस्ति।", "सः बालकः अस्ति।", "error", True, "सा")
-add("5-51", 5, S5, "Gender agreement", "एषः नदी।", "एषा नदी।", "error", True, "एषः")
+add("5-51", 5, S5, "Gender agreement", "एषः नदी।", "एषा नदी।", "error", False, "एषः",
+    note="Not decidable from form: vidyut lists the ī-stems सुन्दरी / नदी in all three genders, so their liṅga set overlaps any partner's and the (deliberately safe) intersection test never fires. Needs a gender lexicon or an LLM prior. Relabelled known-gap 2026-09-24; see docs/vidyut-phase-scope.md §14.")
 add("5-52", 5, S5, "Gender agreement", "एषा वृक्षः।", "एषः वृक्षः।", "error", True, "एषा")
 
 S6 = "6. Verb / धातु / लकार Errors"
