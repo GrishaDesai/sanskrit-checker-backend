@@ -28,6 +28,14 @@ from vidyut.prakriya import (
 )
 
 from app.verb_grammar import VerbGrammar
+from app.declension import decline
+from app.extra_rules import ALL_RULES as EXTRA_RULES
+from app.semantic_frames import (
+    DEMONSTRATIVE_PRATHAMA, FRAMES, GENDER_FIX, MAHAT_ENDINGS, MATUP_ADJECTIVES,
+    MATUP_ENDINGS, NOUN_CLASSES, _ADJ_ROWS,
+)
+
+PREFIXED_FRAME_LEMMAS = frozenset(lemma for f in FRAMES for lemma in f.lemmas)
 
 
 def _pronoun_lookup(table: dict, slp1_word: str):
@@ -162,6 +170,16 @@ CATURTHI_DHATU_MAP: dict[str, tuple[str, str]] = {
     "Irzy": ("क्रुधद्रुहेर्ष्यासूयार्थानां यं प्रति कोपः (१.४.३७)", "धातु 'ईर्ष्य्' requires चतुर्थी"),
 }
 
+# Verbs whose complement is the instrument of the action (karaṇa), not the
+# object. क्रीड् means sport: the ball is what one plays with, so it stands
+# in तृतीया (कर्तृकरणयोस्तृतीया २.३.१८). A lone ablative is not that करण.
+TRTIYA_DHATU_MAP: dict[str, tuple[str, str]] = {
+    "krIq": (
+        "कर्तृकरणयोस्तृतीया (२.३.१८)",
+        "धातु 'क्रीड्' (क्रीडति) takes the thing played with in तृतीया (करण).",
+    ),
+}
+
 # Verbs requiring Pañcamī (Apādāna)
 PANCHAMI_DHATU_MAP: dict[str, tuple[str, str]] = {
     "BI": ("भीत्रार्थानां भयहेतुः (१.४.२५)", "धातु 'भी' (बिभेति) requires पञ्चमी (भयहेतु)"),
@@ -181,7 +199,37 @@ UPAPADA_VIBHAKTI_MAP: dict[str, tuple[str, str, str]] = {
     "vina": ("Dvitiya_Trtiya_Panchami", "पृथग्विनानानाभिस्तृतीयाऽन्यतरस्याम् (२.३.३२)", "'विना' requires द्वितीया, तृतीया, or पञ्चमी"),
     "alam": ("Trtiya", "अलमिति प्रतिषेधार्थे तृतीया", "'अलम्' (निषेधार्थे) requires तृतीया विभक्ति"),
     "bahiH": ("Panchami", "अपादाने पञ्चमी (२.३.२८)", "'बहिः' requires पञ्चमी विभक्ति"),
+    "prati": ("Dvitiya", "लक्षणेत्थम्भूताख्यानभागवीप्सासु प्रतिपर्यनवः (१.४.९०)", "'प्रति' (towards) requires द्वितीया विभक्ति"),
 }
+
+# First- and second-person pronouns, by person and number, then case. A pronoun
+# is outside the noun lexicon, so a case it governs (सह takes तृतीया: त्वया सह,
+# not त्वं सह) is checked against this closed paradigm instead.
+PRONOUN_PARADIGM: dict[tuple[str, str], dict[str, list[str]]] = {
+    ("Uttama", "Eka"): {"Prathama": ["aham"], "Dvitiya": ["mAm", "mA"], "Trtiya": ["mayA"],
+                        "Caturthi": ["mahyam", "me"], "Panchami": ["mat"],
+                        "Sasthi": ["mama", "me"], "Saptami": ["mayi"]},
+    ("Uttama", "Dvi"): {"Prathama": ["AvAm"], "Dvitiya": ["AvAm", "nO"], "Trtiya": ["AvAByAm"],
+                        "Caturthi": ["AvAByAm", "nO"], "Panchami": ["AvAByAm"],
+                        "Sasthi": ["AvayoH", "nO"], "Saptami": ["AvayoH"]},
+    ("Uttama", "Bahu"): {"Prathama": ["vayam"], "Dvitiya": ["asmAn", "naH"], "Trtiya": ["asmABiH"],
+                         "Caturthi": ["asmaByam", "naH"], "Panchami": ["asmat"],
+                         "Sasthi": ["asmAkam", "naH"], "Saptami": ["asmAsu"]},
+    ("Madhyama", "Eka"): {"Prathama": ["tvam"], "Dvitiya": ["tvAm", "tvA"], "Trtiya": ["tvayA"],
+                          "Caturthi": ["tuByam", "te"], "Panchami": ["tvat"],
+                          "Sasthi": ["tava", "te"], "Saptami": ["tvayi"]},
+    ("Madhyama", "Dvi"): {"Prathama": ["yuvAm"], "Dvitiya": ["yuvAm", "vAm"], "Trtiya": ["yuvAByAm"],
+                          "Caturthi": ["yuvAByAm", "vAm"], "Panchami": ["yuvAByAm"],
+                          "Sasthi": ["yuvayoH", "vAm"], "Saptami": ["yuvayoH"]},
+    ("Madhyama", "Bahu"): {"Prathama": ["yUyam"], "Dvitiya": ["yuzmAn", "vaH"], "Trtiya": ["yuzmABiH"],
+                           "Caturthi": ["yuzmaByam", "vaH"], "Panchami": ["yuzmat"],
+                           "Sasthi": ["yuzmAkam", "vaH"], "Saptami": ["yuzmAsu"]},
+}
+_PRONOUN_FORM_CASES: dict[str, tuple[tuple[str, str], set[str]]] = {}
+for _pn, _cases in PRONOUN_PARADIGM.items():
+    for _case, _forms in _cases.items():
+        for _form in _forms:
+            _PRONOUN_FORM_CASES.setdefault(_form, (_pn, set()))[1].add(_case)
 
 # Pronoun person-number registry
 PRONOUN_MAP: dict[str, tuple[str, str]] = {
@@ -296,29 +344,43 @@ class KarakaSyntaxEngine:
             return 0 if kind.endswith("Basic") else 1
         return sorted(entries, key=rank)
 
-    def _case_form(self, nominal_entries: list, vibhakti, vacana=None) -> Optional[str]:
+    def _case_form(self, nominal_entries: list, vibhakti, vacana=None, surface_slp1: str = "") -> Optional[str]:
         """Derive a token's own praatipadika in a different vibhakti/vacana.
 
         Re-derives the requested subanta form via Vyakarana on the same
         pratipadika and linga vidyut already recognised for this token, so
         the result is correct for the word's actual declension class
         instead of a generic (and frequently wrong) stem+suffix guess.
+
+        One कृदन्त reading can derive two strings. Alphabetical order then
+        picked शिशकिषकम् ahead of शिक्षकम्. A form that continues the printed
+        stem wins.
         """
         if not nominal_entries:
             return None
-        entry = self._rank_nominal_entries(nominal_entries)[0]
-        try:
-            args = entry.to_prakriya_args()
-            sub = Pada.Subanta(
-                pratipadika=args.pratipadika,
-                linga=args.linga,
-                vibhakti=vibhakti,
-                vacana=vacana or args.vacana,
-            )
-            forms = sorted({r.text for r in self._vyakarana.derive(sub)})
-            return forms[0] if forms else None
-        except Exception:
-            return None
+        stem = surface_slp1[:-1] if surface_slp1 and surface_slp1[-1] in "HsmM" else surface_slp1
+        fallback = None
+        for entry in self._rank_nominal_entries(nominal_entries):
+            try:
+                args = entry.to_prakriya_args()
+                sub = Pada.Subanta(
+                    pratipadika=args.pratipadika,
+                    linga=args.linga,
+                    vibhakti=vibhakti,
+                    vacana=vacana or args.vacana,
+                )
+                forms = {r.text for r in self._vyakarana.derive(sub)}
+            except Exception:
+                continue
+            if not forms:
+                continue
+            if stem:
+                hits = [form for form in forms if form.startswith(stem)]
+                if hits:
+                    return min(hits, key=len)
+            if fallback is None:
+                fallback = sorted(forms)[0]
+        return fallback
 
     def _has_vibhakti(self, nominal_entries: list, vibhakti) -> bool:
         return any(e.vibhakti == vibhakti for e in nominal_entries)
@@ -386,6 +448,34 @@ class KarakaSyntaxEngine:
         return [e for e in prathama
                 if type(e.pratipadika_entry).__name__.endswith("Basic") == best_is_basic]
 
+    def _later_agreeing_subject(self, tokens, verb_idx: int, verb_forms: list, verb_indices: list) -> bool:
+        """True if a word after the verb, in the same clause, can be its कर्ता.
+
+        A pure negative test ("is there a reading under which the verb agrees?"),
+        so any Basic प्रथमा reading counts, as in the liṅga intersection; कृदन्त
+        homographs are left out, since nearly any word has one. A pronoun counts
+        by its paradigm. The scan stops at the next verb or an इति.
+        """
+        wanted = {(vf.purusha, vf.vacana) for vf in verb_forms}
+        for k in range(verb_idx + 1, len(tokens)):
+            tok = tokens[k]
+            if k in verb_indices or _starts_new_clause(tok):
+                break
+            if _is_avyaya_token(tok):
+                continue
+            pron = _pronoun_lookup(PRONOUN_MAP, tok.text_slp1)
+            if pron is not None:
+                if (getattr(Purusha, pron[0]), getattr(Vacana, pron[1])) in wanted:
+                    return True
+                continue
+            for entry in tok.nominal_entries:
+                if not type(entry.pratipadika_entry).__name__.endswith("Basic"):
+                    continue
+                if entry.vibhakti in (Vibhakti.Prathama, Vibhakti.Sambodhana) and \
+                        (Purusha.Prathama, entry.vacana) in wanted:
+                    return True
+        return False
+
     def _prathama_ambiguity(self, tok) -> tuple[bool, bool]:
         """(linga_is_ambiguous, vacana_is_ambiguous) for a token's Prathama reading.
 
@@ -446,7 +536,11 @@ class KarakaSyntaxEngine:
         best_is_basic = type(ranked[0].pratipadika_entry).__name__.endswith("Basic")
         top = [e for e in entries
                if type(e.pratipadika_entry).__name__.endswith("Basic") == best_is_basic]
-        return len({e.vacana.name for e in top}) > 1
+        # A vocative singular (बालिके = "O girl") does not make a dual's number
+        # doubtful: nobody addresses someone and then speaks of them in the
+        # third person. A locative singular (ग्रामे) still does.
+        return len({e.vacana.name for e in top
+                    if not (e.vibhakti == Vibhakti.Sambodhana and e.vacana == Vacana.Eka)}) > 1
 
     def _visarga_restored_entries(self, tok) -> list:
         """Readings the token would have if a dropped visarga were restored.
@@ -601,6 +695,790 @@ class KarakaSyntaxEngine:
                 return hint
         return None
 
+    def _gender_faithful_entries(self, tok) -> list:
+        """Subanta readings whose gender is one the stem itself lists.
+
+        Kosha declines बालक in the neuter as well as the masculine, and the
+        neuter प्रथमा is spelled बालकम् — the same as the masculine द्वितीया.
+        The stem's own lingas are [Pum], so that neuter प्रथमा is not a
+        reading of this word. कृदन्त homographs of other roots are not either.
+        """
+        out = []
+        for entry in getattr(tok, "nominal_entries", []):
+            stem = entry.pratipadika_entry
+            if type(stem).__name__.endswith("Krdanta"):
+                continue
+            # The Kosha's own gender list is wrong for some everyday nouns
+            # (पुस्तक is neuter, listed masculine); a curated table wins.
+            lingas = getattr(stem, "lingas", None)
+            fix = GENDER_FIX.get(getattr(stem, "lemma", None))
+            # Only a single-gender entry is corrected. A stem the Kosha gives
+            # two or three genders (गुरु: teacher, or heavy) is an adjective too.
+            if fix and (not lingas or len(set(lingas)) < 2):
+                lingas = fix
+            if lingas and entry.linga not in set(lingas):
+                continue
+            out.append(entry)
+        return out
+
+    def _faithful_top(self, tok) -> list:
+        entries = self._gender_faithful_entries(tok)
+        if not entries:
+            return []
+        ranked = self._rank_nominal_entries(entries)
+        best_is_basic = type(ranked[0].pratipadika_entry).__name__.endswith("Basic")
+        return [e for e in entries
+                if type(e.pratipadika_entry).__name__.endswith("Basic") == best_is_basic]
+
+    def _governs_accusative(self, v_tok) -> bool:
+        """True when this verb's karma is द्वितीया.
+
+        The plain hint ``gam`` is not a substring of vidyut's औपदेशिक
+        ``ga\\mx~`` (the anusvāra is written with a slash), so गच्छति would
+        otherwise not count as गम्.
+        """
+        if self._identify_dhatu_hint(v_tok.verb_readings, TRANSITIVE_DHATU_MAP, v_tok.text_slp1):
+            return True
+        if not self._verb_grammar:
+            return False
+        for vf in v_tok.verb_readings:
+            entry = self._verb_grammar._entries.get(vf.dhatu_code)
+            if entry is None:
+                continue
+            raw = entry.dhatu.aupadeshika.replace("\\", "")
+            if "gam" in raw:
+                return True
+        return False
+
+    def _frame_forms(self, noun_class: str) -> dict[str, list[tuple[str, Vibhakti, Vacana]]]:
+        """Surface form -> [(stem, vibhakti, vacana)] for every noun of a class.
+
+        Derived once from the stems in NOUN_CLASSES, so a form is judged by what
+        the word really is, not by how the Kosha happens to read it (ग्रामेण is
+        read there as a participle of an unrelated stem).
+        """
+        cache = self.__dict__.setdefault("_frame_form_cache", {})
+        if noun_class in cache:
+            return cache[noun_class]
+        forms: dict[str, list[tuple[str, Vibhakti, Vacana]]] = {}
+        for stem, linga in NOUN_CLASSES[noun_class].items():
+            for vibhakti in (Vibhakti.Prathama, Vibhakti.Dvitiya, Vibhakti.Trtiya,
+                             Vibhakti.Caturthi, Vibhakti.Panchami, Vibhakti.Sasthi,
+                             Vibhakti.Saptami, Vibhakti.Sambodhana):
+                for vacana in (Vacana.Eka, Vacana.Dvi, Vacana.Bahu):
+                    for text in decline(stem, linga, vibhakti, vacana):
+                        forms.setdefault(text, []).append((stem, vibhakti, vacana))
+        cache[noun_class] = forms
+        return forms
+
+    def _frame_verb_roots(self, v_tok) -> Optional[set[str]]:
+        """Exact roots of a finite active verb, or None if it is not one.
+
+        The root is matched exactly: याच् must not pass as या. A passive is a
+        different frame (the agent is instrumental), so it takes no part.
+        """
+        if not self._verb_grammar or not v_tok.verb_readings:
+            return None
+        if any(vf.prayoga != Prayoga.Kartari for vf in v_tok.verb_readings):
+            return None
+        return {self._verb_grammar.clean_root(vf.aupadeshika) for vf in v_tok.verb_readings}
+
+    def _frame_verb_info(self, v_tok) -> tuple[Optional[str], set]:
+        """(voice, roots) of a finite verb, or (None, empty) if it is neither.
+
+        Active verbs come from the verb grammar, passives from the lexicon's own
+        tiṅanta entries. Mixed or unknown voice returns nothing, so no frame
+        acts on a verb whose voice is in doubt.
+        """
+        roots = self._frame_verb_roots(v_tok)
+        if roots:
+            return "kartari", roots
+        tins = self._tinanta_entries(v_tok)
+        if tins and all(getattr(t, "prayoga", None) == Prayoga.Karmani for t in tins):
+            names = {getattr(getattr(t, "dhatu_entry", None), "clean_text", None) for t in tins}
+            names.discard(None)
+            if names:
+                return "karmani", names
+        return None, set()
+
+    def _has_absolutive(self, tokens) -> bool:
+        """True if the sentence holds a gerund or infinitive (गत्वा, पठितुम्).
+
+        Such a form is a second verb with arguments of its own, so विद्यालयं
+        in विद्यालयं गत्वा पठति belongs to गत्वा, not to the finite verb.
+        """
+        for tok in tokens:
+            for entry in getattr(tok, "nominal_entries", []):
+                krt = getattr(getattr(entry, "pratipadika_entry", None), "krt", None)
+                if krt is not None and _strip_it_markers(str(krt)) in AVYAYA_KRT:
+                    return True
+        return False
+
+    def _frame_issues(self, tokens, verb_indices) -> list:
+        """Case errors that need to know what kind of word a noun is.
+
+        See app/semantic_frames.py. Each frame names a verb, a class of noun and
+        the cases that class cannot take beside that verb. One error is raised
+        only when all of these hold:
+
+        * the sentence has one finite verb, and it is the frame's verb;
+        * exactly one noun of the class is in a wrong case, and *every*
+          possible reading of it is wrong (विद्यालये is also a neuter dual
+          accusative, so it is never flagged);
+        * no other word could itself be the governed argument. Anything that
+          is not plainly a subject, an indeclinable, a pronoun, a partner noun
+          of the frame, or in a case the frame tolerates, makes it silent:
+          ग्रामं विद्यालयेन गच्छति has a destination already, so the
+          instrumental may be a genuine "via".
+        """
+        # A noun that is spelled like a verb form (माता, रामः) is not the verb:
+        # only a word with no noun reading counts, and there must be exactly one.
+        real_verbs = [i for i in verb_indices if not self._faithful_top(tokens[i])]
+        if len(real_verbs) != 1 or self._has_absolutive(tokens):
+            return []
+        v_idx = real_verbs[0]
+        v_tok = tokens[v_idx]
+        voice, roots = self._frame_verb_info(v_tok)
+        lemma = v_tok.lemma or ""
+        if not roots and lemma not in PREFIXED_FRAME_LEMMAS:
+            return []
+
+        found_issues: list = []
+        for frame in FRAMES:
+            if lemma in frame.lemmas:
+                pass
+            elif not roots or voice != frame.voice or not roots <= frame.roots:
+                continue
+            issue = self._apply_frame(frame, tokens, v_idx, v_tok)
+            if issue is not None:
+                found_issues.append(issue)
+        return found_issues
+
+    @staticmethod
+    def _frame_key(slp1: str) -> str:
+        """Printed final anusvāra (शिष्यं) is the final म् the class derives (शिष्यम्)."""
+        return slp1[:-1] + "m" if slp1.endswith("M") else slp1
+
+    def _apply_frame(self, frame, tokens, v_idx: int, v_tok):
+        forms = self._frame_forms(frame.noun_class)
+        wrong = {getattr(Vibhakti, name) for name in frame.wrong}
+        allowed_extra = {getattr(Vibhakti, name) for name in frame.extra_ok}
+
+        # The noun in a wrong case. Its readings come from the class's own
+        # derivation; failing that, from the Kosha when the engine knows its stem.
+        targets = []
+        review_only = False
+        class_stems = set(NOUN_CLASSES[frame.noun_class])
+        for i, tok in enumerate(tokens):
+            if i == v_idx:
+                continue
+            readings = forms.get(self._frame_key(tok.text_slp1))
+            if readings:
+                # Vidyut derives some stems oddly from the bare stem (गीता comes
+                # back as a तृतीया only). Every reading the word's own lexicon
+                # entry gives must also be a derived one, or the derivation is
+                # not to be trusted and nothing is said.
+                kosha = {e.vibhakti for e in self._faithful_top(tok)} - {Vibhakti.Sambodhana}
+                if kosha and not kosha <= {vib for _, vib, _ in readings}:
+                    continue
+                bad = [r for r in readings if r[1] in wrong]
+                rest = [r for r in readings if r[1] not in wrong]
+                # पुस्तके is the locative, but also the neuter dual accusative
+                # ("two books"), which is right. When the only other readings
+                # are such duals and the fix is द्वितीया, it is offered for
+                # review, not asserted.
+                dual_only = bool(rest) and frame.fix == "Dvitiya" and all(
+                    vib in (Vibhakti.Prathama, Vibhakti.Dvitiya, Vibhakti.Sambodhana)
+                    and vac == Vacana.Dvi
+                    for _, vib, vac in rest
+                )
+                if bad and (not rest or dual_only):
+                    stem_, vac_ = bad[0][0], bad[0][2]
+                    targets.append((i, stem_, vac_, bool(rest)))
+                continue
+            # A word the Kosha accepts but the class does not derive (गुरुणः):
+            # trust the Kosha only when the stem is a class stem and every
+            # gender-faithful reading is wrong.
+            stem = transliterate(tok.lemma or "", Scheme.Devanagari, Scheme.Slp1)
+            top = self._faithful_top(tok)
+            if stem in class_stems and top and {e.vibhakti for e in top} <= wrong:
+                targets.append((i, stem, self._rank_nominal_entries(top)[0].vacana, False))
+        if len(targets) != 1:
+            return None
+        n_idx, stem, vacana, review_only = targets[0]
+        n_tok = tokens[n_idx]
+
+        partner_forms = self._frame_forms(frame.partner_class) if frame.partner_class else {}
+        if frame.partner_class and not any(
+            self._frame_key(tokens[i].text_slp1) in partner_forms
+            for i in range(len(tokens)) if i not in (v_idx, n_idx)
+        ):
+            return None
+
+        for i, tok in enumerate(tokens):
+            if i in (v_idx, n_idx) or _is_avyaya_token(tok):
+                continue
+            if _pronoun_lookup(PRONOUN_MAP, tok.text_slp1) is not None:
+                continue
+            if frame.partner_class and self._frame_key(tok.text_slp1) in partner_forms:
+                continue
+            here = {e.vibhakti for e in self._faithful_top(tok)}
+            subject_like = Vibhakti.Prathama in here or (bool(here) and here <= {Vibhakti.Sambodhana})
+            if subject_like and not here & {Vibhakti.Dvitiya, Vibhakti.Caturthi}:
+                continue
+            if here and here <= allowed_extra:
+                continue
+            return None
+
+        linga = NOUN_CLASSES[frame.noun_class][stem]
+        fixed = decline(stem, linga, getattr(Vibhakti, frame.fix), vacana)
+        if not fixed:
+            return None
+        # Several strings can come back; the one that continues the printed
+        # word is the right one (प्रजायै, not प्रजै).
+        surface = n_tok.text_slp1
+        def shared(form: str) -> int:
+            n = 0
+            for a, b in zip(form, surface):
+                if a != b:
+                    break
+                n += 1
+            return n
+        best = sorted(fixed, key=lambda f: (-shared(f), len(f), f))[0]
+        # Vidyut derives some stems oddly from the bare stem (प्रजा -> प्रजै).
+        # The lexicon entry for this very word gives the engine's usual answer;
+        # whichever of the two continues the printed word further wins, and a
+        # tie keeps the derived form.
+        same_stem = [e for e in n_tok.nominal_entries
+                     if getattr(e.pratipadika_entry, "lemma", None) == stem]
+        from_entry = self._case_form(
+            same_stem, getattr(Vibhakti, frame.fix), vacana, surface_slp1=surface) if same_stem else None
+        if from_entry and shared(from_entry) > shared(best):
+            best = from_entry
+        suggested = transliterate(best, Scheme.Slp1, Scheme.Devanagari)
+        if suggested.endswith("म्"):
+            suggested = suggested[:-2] + "ं"
+
+        found = "/".join(sorted(
+            {vib.name for _, vib, _ in forms.get(self._frame_key(n_tok.text_slp1), [])
+             if vib in wrong}
+            or {e.vibhakti.name for e in self._faithful_top(n_tok)}
+        ))
+        description = frame.desc.format(
+            verb=v_tok.text_deva, noun=n_tok.text_deva, found=found, fix=frame.fix)
+        if review_only:
+            description += (
+                f" '{n_tok.text_deva}' can also be read as a dual object (two of them), "
+                f"which would be correct, so this is offered for review. If one is meant, "
+                f"write '{suggested}'."
+            )
+        return SyntaxIssue(
+            token_index=n_idx,
+            token_text=n_tok.text_deva,
+            issue_type="karaka_error",
+            title=frame.title,
+            description=description,
+            suggested_text=suggested,
+            rule_sutra=frame.sutra,
+            severity="review" if review_only else "error",
+        )
+
+    # ------------------------------------------------------------------
+    # Agreement of an adjective or demonstrative with its noun
+    # ------------------------------------------------------------------
+
+    def _modifier_forms(self) -> dict[str, list[tuple[str, str, Linga, Vibhakti, Vacana]]]:
+        """Surface form -> [(kind, lemma, linga, vibhakti, vacana)] for every modifier.
+
+        kind is "adj" or one of the demonstrative families. Built once. An
+        adjective enters only if vidyut derives its three singular nominatives
+        exactly as semantic_frames writes them, so a bad entry excludes itself.
+        """
+        cache = self.__dict__.get("_modifier_form_cache")
+        if cache is not None:
+            return cache
+        forms: dict[str, list[tuple[str, str, Linga, Vibhakti, Vacana]]] = {}
+        cases = (Vibhakti.Prathama, Vibhakti.Dvitiya, Vibhakti.Trtiya, Vibhakti.Caturthi,
+                 Vibhakti.Panchami, Vibhakti.Sasthi, Vibhakti.Saptami)
+        numbers = (Vacana.Eka, Vacana.Dvi, Vacana.Bahu)
+
+        def deva(text: str) -> str:
+            return transliterate(text, Scheme.Devanagari, Scheme.Slp1)
+
+        def add(surface: str, kind: str, lemma: str, linga, vibhakti, vacana) -> None:
+            entry = (kind, lemma, linga, vibhakti, vacana)
+            bucket = forms.setdefault(surface, [])
+            if entry not in bucket:
+                bucket.append(entry)
+
+        for stem_d, fems_d, m_d, f_d, n_d in _ADJ_ROWS:
+            stem = deva(stem_d)
+            fems = [deva(x) for x in fems_d]
+            if not (
+                deva(m_d) in decline(stem, Linga.Pum, Vibhakti.Prathama, Vacana.Eka)
+                and deva(n_d) in decline(stem, Linga.Napumsaka, Vibhakti.Prathama, Vacana.Eka)
+                and any(deva(f_d) in decline(f, Linga.Stri, Vibhakti.Prathama, Vacana.Eka)
+                        for f in fems + [stem])
+            ):
+                continue
+            for vib in cases:
+                for vac in numbers:
+                    for linga in (Linga.Pum, Linga.Napumsaka):
+                        for text in decline(stem, linga, vib, vac):
+                            add(text, "adj", stem, linga, vib, vac)
+                    for f in fems + [stem]:
+                        for text in decline(f, Linga.Stri, vib, vac):
+                            add(text, "adj", stem, Linga.Stri, vib, vac)
+
+        names = {"Pum": Linga.Pum, "Stri": Linga.Stri, "Napumsaka": Linga.Napumsaka}
+        for table, bases in ((MATUP_ENDINGS, MATUP_ADJECTIVES), (MAHAT_ENDINGS, ("mah",))):
+            for base in bases:
+                for (linga_n, vib_n, vac_n), ending in table.items():
+                    add(base + ending, "adj", base + "at", names[linga_n],
+                        getattr(Vibhakti, vib_n), getattr(Vacana, vac_n))
+
+        for family, cells in DEMONSTRATIVE_PRATHAMA.items():
+            for (linga_n, vac_n), text in cells.items():
+                add(text, family, family, names[linga_n], Vibhakti.Prathama, getattr(Vacana, vac_n))
+
+        self._modifier_form_cache = forms
+        return forms
+
+    def _modifier_suggestion(self, kind: str, lemma: str, linga, vibhakti, vacana) -> Optional[str]:
+        """The modifier's form in the noun's gender, number and case, or None."""
+        if kind != "adj":
+            cell = DEMONSTRATIVE_PRATHAMA[kind].get((linga.name, vacana.name))
+            return cell if vibhakti == Vibhakti.Prathama else None
+        # Words written out: -मत्, -वत्, महत्.
+        for table, bases in ((MATUP_ENDINGS, MATUP_ADJECTIVES), (MAHAT_ENDINGS, ("mah",))):
+            for base in bases:
+                if lemma == base + "at":
+                    ending = table.get((linga.name, vibhakti.name, vacana.name))
+                    return base + ending if ending else None
+        row = next((r for r in _ADJ_ROWS
+                    if transliterate(r[0], Scheme.Devanagari, Scheme.Slp1) == lemma), None)
+        if row is None:
+            return None
+        candidates = ([transliterate(x, Scheme.Devanagari, Scheme.Slp1) for x in row[1]] + [lemma]
+                      if linga == Linga.Stri else [lemma])
+        for stem in candidates:
+            out = sorted(decline(stem, linga, vibhakti, vacana))
+            if out:
+                return out[0]
+        return None
+
+    def _noun_readings(self, tok) -> set:
+        """(linga, vibhakti, vacana) of the word read as an ordinary noun, or empty.
+
+        Only plain noun stems count, and only in a gender the stem really has:
+        a participle or a gender the lexicon invents is not evidence.
+        """
+        out = set()
+        for entry in self._gender_faithful_entries(tok):
+            if type(entry.pratipadika_entry).__name__.endswith("Krdanta"):
+                continue
+            # The vocative is spelled like the nominative, and the lexicon
+            # sometimes gives only the vocative reading of a word.
+            vibhakti = Vibhakti.Prathama if entry.vibhakti == Vibhakti.Sambodhana else entry.vibhakti
+            out.add((entry.linga, vibhakti, entry.vacana))
+        return out
+
+    def _modifier_agreement_issues(self, tokens, verb_indices) -> list:
+        """An adjective or demonstrative that does not agree with the noun it stands by.
+
+        सुन्दरः बालिका, सः बालिका, सुन्दरं बालकः: a modifier and its noun share
+        gender, number and case. Two safeguards keep this from firing on free
+        word order:
+
+        * only words in the *same case* are compared. वीरः रामं पश्यति is fine:
+          वीरः is a subject, रामं an object, and they are not one phrase;
+        * a neuter noun whose नominative is spelled like its accusative
+          (फलम्) is not held against a masculine pronoun: सः फलम् खादति is
+          correct, the pronoun being the subject.
+        """
+        forms = self._modifier_forms()
+        issues: list = []
+        n = len(tokens)
+        # The copula (अस्ति, सन्ति, भवति) is a verb whatever bogus noun reading the
+        # lexicon also gives it; any other word spelled like a verb form but
+        # also a noun (फलानि, माता) is not the verb.
+        copula_idx = set()
+        for vi in verb_indices:
+            readings = tokens[vi].verb_readings
+            if readings and self._verb_grammar and {
+                self._verb_grammar.clean_root(vf.aupadeshika) for vf in readings
+            } & {"as", "BU"}:
+                copula_idx.add(vi)
+        verb_indices = [i for i in verb_indices if i in copula_idx or not self._faithful_top(tokens[i])]
+        verbs = set(verb_indices)
+
+        def modifier_of(tok):
+            return forms.get(self._frame_key(tok.text_slp1))
+
+        # A list ("A, B, C च") is a run of separate items, not one phrase.
+        if any(t.text_slp1 in COORDINATING_PARTICLES for t in tokens):
+            return []
+
+        def is_verbish(tok) -> bool:
+            # A tense form with no plain-noun reading (पश्यन्ति). A noun that
+            # merely shares its spelling with a verb root (फलम्) is a noun.
+            return (bool(tok.verb_readings) or bool(self._tinanta_entries(tok))) and not self._faithful_top(tok)
+
+        for i, tok in enumerate(tokens):
+            mod = modifier_of(tok)
+            if not mod or i in verbs and tok.verb_readings and not self._faithful_top(tok):
+                continue
+            if _starts_new_clause(tok):
+                continue
+
+            # The noun it stands by: the next word that is not itself a modifier.
+            j = i + 1
+            while j < n and modifier_of(tokens[j]) and j not in verbs:
+                j += 1
+            attributive = (
+                j < n and j not in verbs and not _is_avyaya_token(tokens[j])
+                and not is_verbish(tokens[j])
+            )
+            target = None
+            if attributive:
+                target = j
+            elif j in copula_idx or j >= n:
+                # Predicate adjective: बालिका सुन्दरी अस्ति. It agrees with the subject, which
+                # is the nearest earlier word with a nominative reading.
+                if j in copula_idx and any(m[0] == "adj" for m in mod):
+                    for k in range(i - 1, -1, -1):
+                        if k in verbs or modifier_of(tokens[k]) or _is_avyaya_token(tokens[k]):
+                            continue
+                        if any(r[1] == Vibhakti.Prathama for r in self._noun_readings(tokens[k])):
+                            target = k
+                            break
+            if target is None or _starts_new_clause(tokens[target]):
+                continue
+            noun = tokens[target]
+            if _pronoun_lookup(PRONOUN_MAP, noun.text_slp1) is not None:
+                continue
+            noun_reads = self._noun_readings(noun)
+            if not noun_reads:
+                continue
+
+            mod_reads = {(m[2], m[3], m[4]) for m in mod}
+            mod_cases = {r[1] for r in mod_reads}
+            shared_cases = mod_cases & {r[1] for r in noun_reads}
+            if not shared_cases:
+                continue          # a different role: not one phrase
+            # A modifier with a reading in some case the noun cannot have may
+            # belong to another phrase (an adverbial सुन्दरं, a locative प्रिये).
+            if not mod_cases <= {r[1] for r in noun_reads}:
+                continue
+            if mod_reads & noun_reads:
+                continue          # they agree in some reading
+            # It may instead end the phrase before it: तीक्ष्णानि after
+            # गन्धद्रव्याणि, with the next phrase beginning right after.
+            if target == j and i > 0:
+                before = tokens[i - 1]
+                if not modifier_of(before) and not _is_avyaya_token(before):
+                    if {(r[0], r[1], r[2]) for r in self._noun_readings(before)} & mod_reads:
+                        continue
+            kinds = {m[0] for m in mod}
+
+            # The neuter whose nominative equals its accusative (फलम्, पुष्पं):
+            # after a demonstrative it is the object, so say nothing; after an
+            # adjective it still cannot be spoken of unless a subject stands
+            # elsewhere or the verb is a copula.
+            noun_cases = {r[1] for r in noun_reads}
+            ambiguous_neuter = (
+                Vibhakti.Prathama in noun_cases and Vibhakti.Dvitiya in noun_cases
+                and all(r[0] == Linga.Napumsaka for r in noun_reads if r[1] in (Vibhakti.Prathama, Vibhakti.Dvitiya))
+            )
+            if ambiguous_neuter and shared_cases <= {Vibhakti.Prathama}:
+                if kinds != {"adj"}:
+                    continue
+                other_subject = any(
+                    k not in (i, target) and k not in verbs and not modifier_of(tokens[k])
+                    and not _is_avyaya_token(tokens[k])
+                    and any(r[1] == Vibhakti.Prathama for r in self._noun_readings(tokens[k]))
+                    for k in range(n)
+                )
+                if not (other_subject or (set(verb_indices) & copula_idx)):
+                    continue
+
+            # Correct the modifier into the noun's gender, number and case.
+            want = sorted(
+                (r for r in noun_reads if r[1] in shared_cases),
+                key=lambda r: (r[1] != Vibhakti.Prathama, r[0].name, r[2].name),
+            )
+            suggestion = None
+            kind, lemma = mod[0][0], mod[0][1]
+            for linga, vib, vac in want:
+                suggestion = self._modifier_suggestion(kind, lemma, linga, vib, vac)
+                if suggestion:
+                    break
+            if not suggestion:
+                continue
+            shown = transliterate(suggestion, Scheme.Slp1, Scheme.Devanagari)
+            if shown.endswith("म्"):
+                shown = shown[:-2] + "ं"
+            if shown == tok.text_deva:
+                continue
+            mod_g = "/".join(sorted({r[0].name for r in mod_reads}))
+            noun_g = "/".join(sorted({r[0].name for r in noun_reads if r[1] in shared_cases}))
+            issues.append(SyntaxIssue(
+                token_index=i,
+                token_text=tok.text_deva,
+                issue_type="agreement_error",
+                title="Modifier Agreement Error (विशेषण-विशेष्य-अन्वय-दोषः)",
+                description=(
+                    f"'{tok.text_deva}' ({mod_g}) must agree with '{noun.text_deva}' ({noun_g}) "
+                    f"in liṅga, vacana and vibhakti."
+                ),
+                suggested_text=shown,
+                rule_sutra="विशेषणं विशेष्येण बहुलम् (२.१.५७) / सरूपाणामेकशेष",
+            ))
+        return issues
+
+    def _accusative_kartā(self, tokens, verb_indices) -> list:
+        """A masculine or feminine accusative standing where the कर्ता should be.
+
+        गच्छति is कर्तरि, so the agent is already expressed by the तिङ् and
+        the agent noun takes प्रथमा (प्रतिपदिकार्थलिङ्गपरिमाणवचनमात्रे प्रथमा,
+        २.३.४६). बालकम् विद्यालयं गच्छति has no such nominative: बालकम् can
+        only be द्वितीया of masculine बालक, and विद्यालयं, beside the verb,
+        is the कर्म. The repair is the प्रथमा of that same stem and number.
+
+        A real nominative, a pronoun, a coordinator, a neuter -अम् (where
+        प्रथमा and द्वितीया are the same word), or a lone object with the
+        agent left unsaid (वनं गच्छति) is left alone.
+        """
+        if len(verb_indices) != 1:
+            return []
+        if any(t.text_slp1 in COORDINATING_PARTICLES for t in tokens):
+            return []
+        v_idx = verb_indices[0]
+        v_tok = tokens[v_idx]
+        kartari = [
+            vf for vf in v_tok.verb_readings
+            if vf.lakara == Lakara.Lat
+            and vf.prayoga == Prayoga.Kartari
+            and vf.purusha == Purusha.Prathama
+        ]
+        if not kartari:
+            return []
+        if not self._governs_accusative(v_tok):
+            return []
+
+        nominals = []
+        for i in range(v_idx):
+            tok = tokens[i]
+            if _is_avyaya_token(tok):
+                continue
+            if _pronoun_lookup(PRONOUN_MAP, tok.text_slp1) is not None:
+                return []
+            top = self._faithful_top(tok)
+            if not top:
+                return []
+            nominals.append((i, tok, top, {e.vibhakti for e in top}))
+
+        if len(nominals) != 2:
+            return []
+        if any(Vibhakti.Prathama in vibs for *_, vibs in nominals):
+            return []
+        earlier_i, earlier, earlier_top, earlier_vibs = nominals[0]
+        _later_i, _later, _later_top, later_vibs = nominals[1]
+        if Vibhakti.Dvitiya not in later_vibs:
+            return []
+        if not (earlier_vibs <= {Vibhakti.Dvitiya}):
+            return []
+
+        suggested_slp1 = self._case_form(earlier_top, Vibhakti.Prathama, surface_slp1=earlier.text_slp1)
+        if suggested_slp1 is None:
+            return []
+        suggested = transliterate(suggested_slp1, Scheme.Slp1, Scheme.Devanagari)
+        if suggested == earlier.text_deva:
+            return []
+        return [
+            SyntaxIssue(
+                token_index=earlier_i,
+                token_text=earlier.text_deva,
+                issue_type="karaka_error",
+                title="Subject Case Error (कर्ता-प्रथमा-दोषः)",
+                description=(
+                    f"'{v_tok.text_deva}' is कर्तरि, so its agent stands in प्रथमा. "
+                    f"'{earlier.text_deva}' is द्वितीया, and "
+                    f"'{nominals[1][1].text_deva}' is the कर्म."
+                ),
+                suggested_text=suggested,
+                rule_sutra="प्रतिपदिकार्थलिङ्गपरिमाणवचनमात्रे प्रथमा (२.३.४६)",
+            )
+        ]
+
+    def _nominative_object(self, tokens, verb_indices) -> list:
+        """A प्रथमा noun beside अहं पठामि is the कर्म, not a second कर्ता.
+
+        शेषे प्रथमः (१.४.१०८) lets a noun be the agent only of a प्रथमपुरुष
+        verb. अहं already agrees with पठामि, so पुस्तकः cannot be that agent.
+        पठ् takes its object in द्वितीया (कर्मणि द्वितीया २.३.२), and the
+        masculine stem has no द्वितीया reading of पुस्तकः, so the printed
+        case is wrong: पुस्तकं. A form that is already द्वितीया, including a
+        neuter where प्रथमा and द्वितीया are the same word (अहं संस्कृतं
+        पठामि), is left alone. Two nominatives with a third-person verb
+        (रामः पिता आगच्छति) are apposition and are not this case.
+        """
+        if len(verb_indices) != 1:
+            return []
+        if any(t.text_slp1 in COORDINATING_PARTICLES for t in tokens):
+            return []
+        v_idx = verb_indices[0]
+        v_tok = tokens[v_idx]
+        finite = [
+            vf for vf in v_tok.verb_readings
+            if vf.lakara == Lakara.Lat
+            and vf.prayoga == Prayoga.Kartari
+            and vf.purusha in (Purusha.Uttama, Purusha.Madhyama)
+        ]
+        if not finite or not self._governs_accusative(v_tok):
+            return []
+        pronoun_ok = False
+        extras = []
+        for i, tok in enumerate(tokens):
+            if i == v_idx or _is_avyaya_token(tok):
+                continue
+            hit = _pronoun_lookup(PRONOUN_MAP, tok.text_slp1)
+            if hit is not None:
+                purusha, vacana = hit
+                if any(
+                    vf.purusha == getattr(Purusha, purusha) and vf.vacana == getattr(Vacana, vacana)
+                    for vf in finite
+                ):
+                    pronoun_ok = True
+                continue
+            top = self._faithful_top(tok)
+            if not top:
+                return []
+            extras.append((i, tok, top, {e.vibhakti for e in top}))
+        if not pronoun_ok or len(extras) != 1:
+            return []
+        index, tok, top, vibs = extras[0]
+        if Vibhakti.Dvitiya in vibs:
+            return []
+        if not (vibs <= {Vibhakti.Prathama, Vibhakti.Sambodhana}):
+            return []
+        suggested_slp1 = self._case_form(top, Vibhakti.Dvitiya, surface_slp1=tok.text_slp1)
+        if suggested_slp1 is None:
+            return []
+        suggested = transliterate(suggested_slp1, Scheme.Slp1, Scheme.Devanagari)
+        if suggested.endswith("म्"):
+            suggested = suggested[:-2] + "ं"
+        if suggested == tok.text_deva:
+            return []
+        return [
+            SyntaxIssue(
+                token_index=index,
+                token_text=tok.text_deva,
+                issue_type="karaka_error",
+                title="Object Case Error (कर्मकारक-विभक्ति-दोषः)",
+                description=(
+                    f"'{v_tok.text_deva}' is {finite[0].purusha.name.lower()}, so its agent is the "
+                    f"pronoun, not '{tok.text_deva}'. The object of this verb stands in द्वितीया."
+                ),
+                suggested_text=suggested,
+                rule_sutra="कर्मणि द्वितीया (२.३.२) / शेषे प्रथमः (१.४.१०८)",
+            )
+        ]
+
+    def _tinanta_entries(self, tok) -> list:
+        """Tinanta readings of the printed word, or of its spelling suggestion.
+
+        ग्मयते is not a word. Its suggestion गम्यते is, and the lexicon
+        records that form as कर्मणि. The case check has to see that prayoga
+        even though the printed string itself is not in the lexicon.
+        """
+        lookup = getattr(tok, "kosha_lookup", None)
+        if lookup is None:
+            return []
+        words = [tok.text_slp1]
+        suggestion = getattr(tok, "suggestion", None)
+        if suggestion:
+            try:
+                words.append(transliterate(suggestion, Scheme.Devanagari, Scheme.Slp1))
+            except Exception:
+                pass
+        for word in words:
+            tins = [e for e in lookup(word) if type(e).__name__.endswith("Tinanta")]
+            if tins:
+                return tins
+        return []
+
+    def _is_passive_only(self, tok) -> bool:
+        """True when every tinanta reading is कर्मणि, with no कर्तरि reading.
+
+        युध्यते is both कर्तरि and कर्मणि, so it is not this case.
+        गम्यते and पूज्यते are कर्मणि only.
+        """
+        tins = self._tinanta_entries(tok)
+        if not tins:
+            return False
+        names = []
+        for entry in tins:
+            prayoga = getattr(entry, "prayoga", None)
+            names.append(str(getattr(prayoga, "name", prayoga)).lower())
+        if any(name == "kartari" for name in names):
+            return False
+        return any("karma" in name for name in names)
+
+    def _passive_object(self, tokens) -> list:
+        """A द्वितीया object beside a कर्मणि verb is already expressed by the verb.
+
+        अनभिहिते (२.३.१): a kāraka the verb itself expresses is not also
+        given a vibhakti. कर्मणि प्रयोग puts the object in प्रथमा, so
+        ग्रामं गम्यते is ग्रामः गम्यते. A neuter whose प्रथमा and द्वितीया
+        are the same word, and a verb that also has a कर्तरि reading, are
+        left alone.
+        """
+        if any(t.text_slp1 in COORDINATING_PARTICLES for t in tokens):
+            return []
+        passive = [i for i, tok in enumerate(tokens) if self._is_passive_only(tok)]
+        if len(passive) != 1:
+            return []
+        v_idx = passive[0]
+        v_tok = tokens[v_idx]
+        candidates = []
+        for i, tok in enumerate(tokens):
+            if i == v_idx or _is_avyaya_token(tok):
+                continue
+            if _pronoun_lookup(PRONOUN_MAP, tok.text_slp1) is not None:
+                continue
+            top = self._faithful_top(tok)
+            if not top:
+                return []
+            vibs = {e.vibhakti for e in top}
+            if Vibhakti.Prathama in vibs or not (vibs <= {Vibhakti.Dvitiya}):
+                continue
+            candidates.append((i, tok, top))
+        if len(candidates) != 1:
+            return []
+        index, tok, top = candidates[0]
+        suggested_slp1 = self._case_form(top, Vibhakti.Prathama, surface_slp1=tok.text_slp1)
+        if suggested_slp1 is None:
+            return []
+        suggested = transliterate(suggested_slp1, Scheme.Slp1, Scheme.Devanagari)
+        if suggested == tok.text_deva:
+            return []
+        verb_shown = v_tok.suggestion or v_tok.text_deva
+        return [
+            SyntaxIssue(
+                token_index=index,
+                token_text=tok.text_deva,
+                issue_type="karaka_error",
+                title="Passive Object Case (कर्मणि-प्रथमा)",
+                description=(
+                    f"'{verb_shown}' is कर्मणि, so the object is already expressed by the verb. "
+                    f"अनभिहिते puts '{tok.text_deva}' in प्रथमा, not द्वितीया."
+                ),
+                suggested_text=suggested,
+                rule_sutra="अनभिहिते (२.३.१)",
+            )
+        ]
+
     def analyze_sentence(self, tokens: list) -> tuple[list[SyntaxIssue], list[SamasaAnalysis]]:
         """Analyzes a sequence of token results for syntactic/kāraka issues."""
         issues: list[SyntaxIssue] = []
@@ -641,6 +1519,11 @@ class KarakaSyntaxEngine:
         for i, t in enumerate(tokens):
             analysis_str = t.analysis or ""
             t_slp1 = t.text_slp1
+            # सह, विना, नमः and the like are indeclinables that govern a case;
+            # they are never the finite verb, however a verb root spells them
+            # (सह् -> "सहामि" beside अहम्).
+            if t_slp1 in UPAPADA_VIBHAKTI_MAP and _is_avyaya_token(t):
+                continue
             if (
                 t.verb_readings
                 and not has_uttama_madhyama_pronoun
@@ -737,6 +1620,14 @@ class KarakaSyntaxEngine:
                     "Sampradāna Kāraka Error (सम्प्रदान-कारक-दोषः)", desc, sutra,
                 ))
 
+            trtiya_hint = self._identify_dhatu_hint(v_tok.verb_readings, TRTIYA_DHATU_MAP, v_slp1)
+            if trtiya_hint:
+                sutra, desc = TRTIYA_DHATU_MAP[trtiya_hint]
+                requirements.append((
+                    Vibhakti.Trtiya,
+                    "Karaṇa Kāraka Error (करणकारक-विभक्ति-दोषः)", desc, sutra,
+                ))
+
             panchami_hint = self._identify_dhatu_hint(v_tok.verb_readings, PANCHAMI_DHATU_MAP, v_slp1)
             if panchami_hint is None and "biBe" in v_slp1 and "BI" in PANCHAMI_DHATU_MAP:
                 panchami_hint = "BI"
@@ -768,9 +1659,18 @@ class KarakaSyntaxEngine:
                 # carry. षष्ठी is the exception: शेषे षष्ठी (२.३.५०) defines it
                 # as precisely the non-kāraka remainder, so a genitive
                 # standing as a verb's only argument is a real defect.
-                if not (n_vibhaktis <= NON_KARAKA_VIBHAKTIS):
+                # षष्ठी is never itself a kāraka. For क्रीड् the complement is
+                # करण, and a word that can only be read as पञ्चमी is not an
+                # अपादान sitting beside some other argument: it is the
+                # complement, in the wrong case. A locative (उद्याने क्रीडति)
+                # still has a सप्तमी reading, so it is left alone.
+                ablative_for_instrument = (
+                    required == Vibhakti.Trtiya
+                    and n_vibhaktis <= {Vibhakti.Panchami}
+                )
+                if not (n_vibhaktis <= NON_KARAKA_VIBHAKTIS or ablative_for_instrument):
                     continue
-                suggested_slp1 = self._case_form(n_tok.nominal_entries, required)
+                suggested_slp1 = self._case_form(n_tok.nominal_entries, required, surface_slp1=n_tok.text_slp1)
                 if suggested_slp1 is None:
                     continue   # no grammatically verified correction available
                 found = "/".join(sorted(v.name for v in n_vibhaktis))
@@ -797,21 +1697,57 @@ class KarakaSyntaxEngine:
         # only षष्ठी as before. This covers instrumental and dative arguments.
         for i, t in enumerate(tokens):
             t_slp1 = t.text_slp1
-            if t_slp1 not in UPAPADA_VIBHAKTI_MAP or i == 0:
+            if t_slp1 not in UPAPADA_VIBHAKTI_MAP:
                 continue
             req_name, sutra, desc = UPAPADA_VIBHAKTI_MAP[t_slp1]
             allowed = {getattr(Vibhakti, part) for part in req_name.split("_")}
-            prev_tok = tokens[i - 1]
+            # The governed word stands before the upapada (शिवाय नमः, ग्रामं प्रति)
+            # or, when the upapada opens the phrase, after it (नमः शिवाय).
+            if i > 0:
+                g_idx = i - 1
+            elif len(tokens) > 1:
+                g_idx = 1
+            else:
+                continue
+            prev_tok = tokens[g_idx]
             if _is_avyaya_token(prev_tok):
                 continue
-            prev_vibhaktis = {e.vibhakti for e in self._top_rank_entries(prev_tok)}
+
+            # A first- or second-person pronoun is not in the noun lexicon, but
+            # its paradigm is closed: त्वं सह is wrong, त्वया सह is right.
+            key = prev_tok.text_slp1
+            pron = _PRONOUN_FORM_CASES.get(key[:-1] + "m" if key.endswith("M") else key)
+            if pron is not None:
+                person_number, cases = pron
+                want = [a_.name for a_ in sorted(allowed, key=lambda x: x.name)]
+                if cases & set(want):
+                    continue
+                fixed_forms = PRONOUN_PARADIGM[person_number].get(want[0])
+                if not fixed_forms:
+                    continue
+                issues.append(
+                    SyntaxIssue(
+                        token_index=g_idx,
+                        token_text=prev_tok.text_deva,
+                        issue_type="upapada_error",
+                        title="Upapada Vibhakti Error (उपपद-विभक्ति-दोषः)",
+                        description=f"{desc}, but '{prev_tok.text_deva}' is in {'/'.join(sorted(cases))} vibhakti.",
+                        suggested_text=transliterate(fixed_forms[0], Scheme.Slp1, Scheme.Devanagari),
+                        rule_sutra=sutra,
+                    )
+                )
+                continue
+
+            prev_vibhaktis = {e.vibhakti for e in (self._faithful_top(prev_tok) or self._top_rank_entries(prev_tok))}
             if not prev_vibhaktis or prev_vibhaktis & allowed:
                 continue   # unanalysed, or a reading in a governed case exists
 
             # Correct into the first governed case the word can actually be
             # derived in; where विना licenses several, any of them is right.
+            own = self._faithful_top(prev_tok) or prev_tok.nominal_entries
+            own_vacana = self._rank_nominal_entries(own)[0].vacana if own else None
             suggested_slp1 = next(
-                (f for f in (self._case_form(prev_tok.nominal_entries, v)
+                (f for f in (self._case_form(own, v, own_vacana, surface_slp1=prev_tok.text_slp1)
                              for v in sorted(allowed, key=lambda x: x.name))
                  if f is not None),
                 None,
@@ -819,17 +1755,48 @@ class KarakaSyntaxEngine:
             if suggested_slp1 is None:
                 continue
             found = "/".join(sorted(v.name for v in prev_vibhaktis))
+            suggested = transliterate(suggested_slp1, Scheme.Slp1, Scheme.Devanagari)
+            if suggested.endswith("म्"):
+                suggested = suggested[:-2] + "ं"
             issues.append(
                 SyntaxIssue(
-                    token_index=i - 1,
+                    token_index=g_idx,
                     token_text=prev_tok.text_deva,
                     issue_type="upapada_error",
                     title="Upapada Vibhakti Error (उपपद-विभक्ति-दोषः)",
                     description=f"{desc}, but '{prev_tok.text_deva}' is in {found} vibhakti.",
-                    suggested_text=transliterate(suggested_slp1, Scheme.Slp1, Scheme.Devanagari),
+                    suggested_text=suggested,
                     rule_sutra=sutra,
                 )
             )
+
+        # A finding grounded in what the word *is* replaces a generic one on the
+        # same token (फलस्य ददाति: not फलाय, but फलम्).
+        try:
+            frame_issues = self._frame_issues(tokens, verb_indices)
+        except Exception:
+            frame_issues = []   # an optional layer: never let it break a check
+        for frame_issue in frame_issues:
+            issues = [x for x in issues if x.token_index != frame_issue.token_index]
+            issues.append(frame_issue)
+        try:
+            modifier_issues = self._modifier_agreement_issues(tokens, verb_indices)
+        except Exception:
+            modifier_issues = []   # an optional layer: never let it break a check
+        for mod_issue in modifier_issues:
+            issues = [x for x in issues if x.token_index != mod_issue.token_index]
+            issues.append(mod_issue)
+        for rule in EXTRA_RULES:
+            try:
+                extra = rule(self, tokens, verb_indices)
+            except Exception:
+                extra = []             # an optional layer: never let it break a check
+            for extra_issue in extra:
+                issues = [x for x in issues if x.token_index != extra_issue.token_index]
+                issues.append(extra_issue)
+        issues.extend(self._accusative_kartā(tokens, verb_indices))
+        issues.extend(self._nominative_object(tokens, verb_indices))
+        issues.extend(self._passive_object(tokens))
 
         # 5. Gender (liNga) agreement in bare nominal apposition ("sundaraH
         # bAlikA", "saH bAlikA asti"). Deliberately narrow: it only runs when
@@ -853,6 +1820,19 @@ class KarakaSyntaxEngine:
         # The same local particle test used for the subject applies here.
         if not has_action_verb and not self._has_coordinated_subject(tokens, len(tokens)):
             copula_indices = set(verb_indices)
+            # With more than two nominatives in a verbless clause, form cannot
+            # say which two make one विशेषण–विशेष्य phrase and which are separate
+            # predications: ...पणो दण्डः, शुल्कं मातुः, भोगः षोडशगुणः is "the fine
+            # is ..., the fee is ..., the share is ...", and दण्डः / शुल्कं were
+            # never one phrase. Nouns of different gender may stand as subject
+            # and predicate (वेदाः प्रमाणम्), and the lexicon lists nearly every
+            # a-stem in all three genders, so it cannot tell noun from adjective
+            # either. A clash there is offered for review, not asserted.
+            nominative_count = sum(
+                1 for k, t in enumerate(tokens)
+                if k not in copula_indices and not _is_avyaya_token(t) and self._prathama_lingas(t)
+            )
+            crowded_clause = nominative_count > 2
             for i in range(len(tokens) - 1):
                 a = tokens[i]
                 j = i + 1
@@ -911,9 +1891,16 @@ class KarakaSyntaxEngine:
 
                 participle_clash = _is_participle(a) or _is_participle(b)
                 ambiguous_analysis = (a_linga_amb or b_linga_amb or a_vacana_amb or b_vacana_amb)
-                severity = "review" if (participle_clash or ambiguous_analysis) else "error"
+                severity = ("review" if (participle_clash or ambiguous_analysis or crowded_clause)
+                            else "error")
 
                 hedge = ""
+                if crowded_clause and not (participle_clash or ambiguous_analysis):
+                    hedge = (
+                        "  The sentence has more than two nominatives, so these two may "
+                        "be separate predications rather than one phrase; offered for "
+                        "review rather than reported as a confirmed error."
+                    )
                 if participle_clash:
                     hedge = (
                         "  A participle may function adverbially or in an absolute "
@@ -983,6 +1970,16 @@ class KarakaSyntaxEngine:
                 # to have an opinion about. Skipping keeps the search going,
                 # so a real subject later in the clause is still found.
                 if self._vacana_is_undetermined(t):
+                    continue
+                # An adjective that stands before a noun qualifies it; the noun is
+                # the subject. बुद्धिमान् बालिकाः पठन्ति has बालिकाः as its subject, and
+                # the plural verb is right.
+                if (
+                    idx + 1 < first_verb_idx
+                    and self._modifier_forms().get(self._frame_key(t_slp1))
+                    and _pronoun_lookup(PRONOUN_MAP, t_slp1) is None
+                    and any(m[0] == "adj" for m in self._modifier_forms().get(self._frame_key(t_slp1)))
+                ):
                     continue
                 if _pronoun_lookup(PRONOUN_MAP, t_slp1) is not None or self._has_vibhakti(t.nominal_entries, Vibhakti.Prathama):
                     subj_tok = t
@@ -1135,6 +2132,13 @@ class KarakaSyntaxEngine:
                     non_prathama_verb or (neuter_subject and takes_an_object))
 
                 if object_reading_available:
+                    pass
+                elif exact_readings and not agrees and self._later_agreeing_subject(
+                        tokens, first_verb_idx, exact_readings, verb_indices):
+                    # Word order is free: the कर्ता may follow the verb (मन्यन्ते
+                    # इतरे जनाः, भजन्ते नीलमक्षिकाः). A nominative after the verb
+                    # that agrees with it is a reading under which nothing is
+                    # wrong, so the earlier mismatching word is not asserted.
                     pass
                 elif exact_readings and not agrees and self._verb_grammar:
                     dhatu_code = exact_readings[0].dhatu_code

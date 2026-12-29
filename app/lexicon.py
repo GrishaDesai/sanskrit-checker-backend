@@ -9,7 +9,7 @@ Provides:
   3. Extensible dictionary for custom textbook / domain words.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
 from vidyut.lipi import Scheme, transliterate
@@ -67,6 +67,8 @@ class LexiconEntry:
     analysis: str
     is_valid: bool = True
     subanta: Optional[SupplementalSubantaEntry] = None
+    # Every other reading of the same spelling (a neuter's nominative and accusative).
+    more_subantas: list = field(default_factory=list)
 
 
 # Standard avyayas (indeclinables) commonly used in Sanskrit texts
@@ -161,6 +163,13 @@ class SupplementalLexicon:
             (Pratipadika.basic("Pala"), Linga.Napumsaka, "Pala"),
             (Pratipadika.basic("vanam"), Linga.Napumsaka, "vana"),
             (Pratipadika.basic("jalam"), Linga.Napumsaka, "jala"),
+            # Everyday school words the base Kosha lacks.
+            (Pratipadika.basic("patra"), Linga.Napumsaka, "patra"),
+            (Pratipadika.basic("kalama"), Linga.Pum, "kalama"),
+            (Pratipadika.basic("kAgaja"), Linga.Pum, "kAgaja"),
+            (Pratipadika.basic("lekha"), Linga.Pum, "lekha"),
+            (Pratipadika.basic("upahAra"), Linga.Pum, "upahAra"),
+            (Pratipadika.nyap("lekanI"), Linga.Stri, "lekanI"),
         ]
 
         vibhaktis = [
@@ -198,11 +207,17 @@ class SupplementalLexicon:
                             )
                             # Store both surface form and s/r-normalized padanta form
                             subanta_entry = SupplementalSubantaEntry(p)
+                            previous = self._entries.get(form_slp1)
                             self._entries[form_slp1] = LexiconEntry(
                                 text_slp1=form_slp1,
                                 lemma=lemma,
                                 analysis=analysis,
                                 subanta=subanta_entry,
+                                more_subantas=(
+                                    ([previous.subanta] + previous.more_subantas)
+                                    if previous is not None and previous.subanta is not None
+                                    and previous.lemma == lemma else []
+                                ),
                             )
                             # If ends in 'H' (visarga), also store with 's' and 'r' for kosha compatibility
                             if form_slp1.endswith("H"):

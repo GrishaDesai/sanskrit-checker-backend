@@ -67,6 +67,7 @@ def health():
         "engine_loaded": engine is not None,
         "segmenter": segmenter_requested(),
         "scholar": engine.scholar_status() if engine is not None else "off",
+        "scholar_download": engine.scholar_download() if engine is not None else None,
     }
 
 

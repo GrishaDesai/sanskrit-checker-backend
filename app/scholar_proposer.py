@@ -11,6 +11,7 @@ import os
 import queue
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 from app.segment_proposer import segmenter_requested
@@ -30,6 +31,28 @@ _WEIGHT_COMMIT = "989aa7980e4cf806f80c7fef2b1adb7bc71aa306"
 # so the loader is allowed several hours. A check does not block on this.
 _LOAD_TIMEOUT_S = 6 * 60 * 60
 _REQUEST_TIMEOUT_S = 180
+
+
+def download_progress() -> dict:
+    """Bytes of the weight file already on disk. The download happens once."""
+    root = Path.home() / ".cache" / "huggingface" / "hub" / "models--Qwen--Qwen2.5-1.5B-Instruct"
+    blobs = root / "blobs"
+    received = 0
+    newest = 0.0
+    if blobs.is_dir():
+        for child in blobs.iterdir():
+            name = child.name
+            if child.is_file() and (name == _WEIGHT_HASH or name.startswith(_WEIGHT_HASH + ".")):
+                stat = child.stat()
+                received = max(received, stat.st_size)
+                newest = max(newest, stat.st_mtime)
+    received = min(received, _WEIGHT_BYTES)
+    return {
+        "received": received,
+        "total": _WEIGHT_BYTES,
+        "complete": received >= _WEIGHT_BYTES,
+        "active": newest > 0 and (time.time() - newest) < 20,
+    }
 
 
 def _link_finished_weights() -> None:
@@ -58,6 +81,7 @@ class ScholarProposer:
         self._next_id = 0
         self._boot_started = False
         self._log = None
+        self._answers: dict[str, list[dict]] = {}
 
     @property
     def enabled(self) -> bool:
@@ -76,10 +100,25 @@ class ScholarProposer:
         self._status = "loading"
         threading.Thread(target=self._ensure_worker, name="scholar-boot", daemon=True).start()
 
-    def review(self, text: str) -> list[dict]:
-        """Findings for the whole sentence, or nothing if Qwen is not ready."""
-        if not self._ready or not text.strip():
+    def review(
+        self,
+        text: str,
+        tokens: list | None = None,
+        flagged: list | None = None,
+        compounds: list | None = None,
+    ) -> list[dict]:
+        """Findings for the whole sentence, or nothing if Qwen is not ready.
+
+        The same printed text is not sent to the model twice. A second check
+        of a sentence already answered comes back from memory. The worker
+        receives the engine's token analysis and the issues already flagged.
+        """
+        key = text.strip()
+        if not self._ready or not key:
             return []
+        remembered = self._answers.get(key)
+        if remembered is not None:
+            return [dict(item) for item in remembered]
         if self._proc is None or self._proc.poll() is not None:
             self._fail()
             return []
@@ -91,7 +130,17 @@ class ScholarProposer:
             assert self._proc is not None and self._proc.stdin is not None
             try:
                 self._proc.stdin.write(
-                    json.dumps({"id": req_id, "text": text}, ensure_ascii=False) + "\n"
+                    json.dumps(
+                        {
+                            "id": req_id,
+                            "text": text,
+                            "tokens": tokens or [],
+                            "flagged": flagged or [],
+                            "compounds": compounds or [],
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
                 )
                 self._proc.stdin.flush()
             except Exception:
@@ -107,8 +156,11 @@ class ScholarProposer:
             return []
         if payload.get("error") or payload.get("id") != req_id:
             return []
-        findings = payload.get("findings") or []
-        return [item for item in findings if isinstance(item, dict)]
+        findings = [item for item in (payload.get("findings") or []) if isinstance(item, dict)]
+        if len(self._answers) >= 80:
+            self._answers.pop(next(iter(self._answers)))
+        self._answers[key] = findings
+        return [dict(item) for item in findings]
 
     def _ensure_worker(self) -> bool:
         _link_finished_weights()
@@ -120,6 +172,7 @@ class ScholarProposer:
             return False
         env = os.environ.copy()
         env.setdefault("SANSKRIT_QWEN_MODEL", "Qwen/Qwen2.5-1.5B-Instruct")
+        env["PYTHONIOENCODING"] = "utf-8"
         # The xet transfer left the weight file at 0 bytes on this machine.
         env["HF_HUB_DISABLE_XET"] = "1"
         env["HF_HUB_DOWNLOAD_TIMEOUT"] = "300"

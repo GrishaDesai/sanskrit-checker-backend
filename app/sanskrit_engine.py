@@ -22,11 +22,13 @@ from typing import Optional
 from vidyut.cheda import Chedaka
 from vidyut.kosha import Kosha
 from vidyut.lipi import Scheme, transliterate
+from vidyut.prakriya import Vacana, Vibhakti
 
 from app.lexicon import SupplementalLexicon
 from app.sandhi_checker import SandhiChecker
 from app.scholar_proposer import ScholarProposer
 from app.segment_proposer import SegmentProposer
+from app.semantic_frames import COMMON_MISSPELLINGS
 from app.karaka_syntax import (
     KarakaSyntaxEngine, SyntaxIssue, SamasaAnalysis, PRONOUN_MAP, _pronoun_lookup,
     AVYAYA_KRT, _strip_it_markers,
@@ -38,6 +40,31 @@ from app.verb_grammar import VerbForm, VerbGrammar
 WORD_PATTERN = re.compile(
     r"[\u0901-\u0939\u093d-\u094f\u0951-\u0954\u0958-\u0963\u0970-\u097f]+"
 )
+
+# Short labels for the analysis line the scholar sees. SLP1 names would
+# hide the case from the model.
+_SCHOLAR_CASE = {
+    "Prathama": "प्रथमा",
+    "Dvitiya": "द्वितीया",
+    "Trtiya": "तृतीया",
+    "Caturthi": "चतुर्थी",
+    "Panchami": "पञ्चमी",
+    "Sasthi": "षष्ठी",
+    "Saptami": "सप्तमी",
+    "Sambodhana": "सम्बोधन",
+}
+_SCHOLAR_GENDER = {"Pum": "पुं", "Stri": "स्त्री", "Napumsaka": "नपुं"}
+_SCHOLAR_NUMBER = {"Eka": "एक", "Dvi": "द्वि", "Bahu": "बहु"}
+# The lexicon sometimes calls these nouns. They are indeclinables, and the
+# scholar needs to see that or it will treat the genitive beside them as fine.
+_SCHOLAR_PARTICLE = {
+    "परितः": "अव्यय परितः, governs the noun beside it in द्वितीया",
+    "अलं": "अव्यय अलम्, governs the noun beside it in तृतीया",
+    "अलम्": "अव्यय अलम्, governs the noun beside it in तृतीया",
+    "सह": "अव्यय सह, governs the noun beside it in तृतीया",
+    "विना": "अव्यय विना, governs the noun beside it in द्वितीया, तृतीया, or पञ्चमी",
+    "नमः": "अव्यय नमः, governs the noun beside it in चतुर्थी",
+}
 
 # Phonetic/visual confusability classes used only to constrain which letter
 # substitutions the general spelling-candidate generator below will try --
@@ -184,6 +211,38 @@ def _tinanta_analysis(root_deva: str, vf) -> str:
     )
 
 
+
+class _PrathamaTwinSubanta:
+    """A सम्बोधन dual or plural read as the प्रथमा it is spelled like.
+
+    In the dual and the plural the vocative and the nominative are the same
+    word. For some words the lexicon returns only the vocative (छात्राः,
+    बालिकाः), so the checker never saw them as subjects at all.
+    """
+
+    vibhakti = Vibhakti.Prathama
+
+    def __init__(self, base):
+        self._base = base
+
+    def __getattr__(self, name):
+        return getattr(self._base, name)
+
+    def to_prakriya_args(self):
+        return self._base.to_prakriya_args()
+
+
+def _with_prathama_twins(entries: list) -> list:
+    have = {(e.linga, e.vacana) for e in entries if e.vibhakti == Vibhakti.Prathama}
+    twins = []
+    for e in entries:
+        key = (e.linga, e.vacana)
+        if e.vibhakti == Vibhakti.Sambodhana and e.vacana != Vacana.Eka and key not in have:
+            twins.append(_PrathamaTwinSubanta(e))
+            have.add(key)
+    return entries + twins
+
+
 @dataclass
 class TokenResult:
     text_deva: str          # the token in Devanagari, as written / segmented
@@ -263,6 +322,10 @@ class SanskritEngine:
 
     def scholar_status(self) -> str:
         return self._scholar.status
+
+    def scholar_download(self) -> dict:
+        from app.scholar_proposer import download_progress
+        return download_progress()
 
     def _describe(self, entry) -> str:
         """User-friendly grammatical description of a kosha entry."""
@@ -677,10 +740,11 @@ class SanskritEngine:
         absence is informative, never as an analysis to act on.
         """
         pieces = self._chedaka.run(slp1_word)
-        if len(pieces) < 2:
-            return False
-        if any(p.data is None for p in pieces):
-            return False
+        if len(pieces) < 2 or any(p.data is None for p in pieces):
+            # Chedaka often cannot cut a fused pair at all (चोक्तं, अत्रैवं,
+            # संहतास्तु come back unsplit). The same test is then put to the
+            # engine's own sandhi-inverse reading.
+            return self._is_function_word_fusion(slp1_word)
         # At least one piece must be a particle, indeclinable or pronoun.
         # This is what separates a fused pada pair from a compound. External
         # sandhi is printed as one graphic unit mainly around clitics and
@@ -694,7 +758,7 @@ class SanskritEngine:
         # pieces are neither content words nor real particles (अहेतुमन् ->
         # अह + इत् + उम् + अन्, शनैर् -> शन् + अ + अ + ईर्).
         if not any(self._is_function_word(p.text) for p in pieces):
-            return False
+            return self._is_function_word_fusion(slp1_word)
         if "".join(p.text for p in pieces) != slp1_word:
             return True
         # The pieces abut, but the junction can still carry sandhi that this
@@ -704,7 +768,76 @@ class SanskritEngine:
         # मध्यतस्तु likewise). A non-final piece still ending in -s/-r is
         # therefore evidence that sandhi joined it to what follows, since
         # standing alone it would have been written -ः.
-        return any(p.text.endswith(("s", "r")) for p in pieces[:-1])
+        return (any(p.text.endswith(("s", "r")) for p in pieces[:-1])
+                or self._is_function_word_fusion(slp1_word))
+
+    def _is_function_word_fusion(self, slp1_word: str) -> bool:
+        """The `_is_productively_composite` test, on the sandhi-inverse reading.
+
+        Two recognised pieces, one of them a particle, indeclinable or pronoun,
+        whose sandhi join gives back the written word with the sandhi visible
+        (च + उक्तं -> चोक्तं, अत्र + एवं -> अत्रैवं), or a first piece in its
+        underlying -स्/-र् (संहतास् + तु). Pieces whose visarga or repha the
+        written word does not contain are discarded, as in `_choose_fusion`.
+        A content + content reading (विध + आलयः) does not qualify: a samāsa is
+        one word, and its absence from the lexicon stays informative.
+        """
+        for left, right in self._fusion_candidates(slp1_word):
+            if self._spurious_visarga(left, slp1_word) or self._invented_repha(left, slp1_word):
+                continue
+            if not (self._is_function_word(left) or self._is_function_word(right)):
+                continue
+            if not self._same_written_form(slp1_word, self._join_pieces([left, right])):
+                continue
+            if not self._same_written_form(slp1_word, left + right) or left.endswith(("s", "r")):
+                return True
+        return False
+
+    _NATVA_TRIGGERS = frozenset("rfFz")            # र ऋ ॠ ष (रषाभ्यां नो णः समानपदे ८.४.१)
+    _NATVA_TRANSPARENT = frozenset("aAiIuUfFxXeEoOhyvrkKgGNpPbBmM")  # अट्कुप्वाङ्नुम् (८.४.२)
+    _NATVA_FOLLOWING = frozenset("aAiIuUfFxXeEoOyvnm")
+
+    @classmethod
+    def _natva_environment(cls, word: str, index: int) -> bool:
+        """True if न at `index` stands where ८.४.१–२ make it ण.
+
+        A र/ऋ/ष earlier in the word with only अट् (vowels, ह य व र), कु, पु,
+        आङ् or नुम् (anusvāra) between, and the न not word-final
+        (पदान्तस्य ८.४.३७) but before a vowel, य, व, न or म.
+        """
+        if index + 1 >= len(word) or word[index + 1] not in cls._NATVA_FOLLOWING:
+            return False
+        for ch in reversed(word[:index]):
+            if ch in cls._NATVA_TRIGGERS:
+                return True
+            if ch not in cls._NATVA_TRANSPARENT:
+                return False
+        return False
+
+    def _unlicensed_natva(self, word: str, candidate: str) -> bool:
+        """A न→ण "correction" where no णत्व rule applies (शनैर् -> शणैर्).
+
+        Such a candidate may be a real word (शणैः, of शण), but the written न
+        is not a णत्व error, so it is not asserted.
+        """
+        if len(word) != len(candidate):
+            return False
+        diffs = [i for i, (a, b) in enumerate(zip(word, candidate)) if a != b]
+        natva = [i for i in diffs if word[i] == "n" and candidate[i] == "R"]
+        return bool(natva) and any(not self._natva_environment(word, i) for i in natva)
+
+    def _natva_correction(self, word: str) -> Optional[str]:
+        """The one recognised form that applies a required णत्व the word skipped.
+
+        रामेन -> रामेण, वर्षेन -> वर्षेण: derived from ८.४.१–२, not from a list.
+        """
+        found = {
+            word[:i] + "R" + word[i + 1:]
+            for i, ch in enumerate(word)
+            if ch == "n" and self._natva_environment(word, i)
+        }
+        valid = [c for c in found if self._is_recognized(c)]
+        return valid[0] if len(valid) == 1 else None
 
     def _is_function_word(self, slp1_word: str) -> bool:
         """True if this surface form has an indeclinable or pronoun reading.
@@ -816,7 +949,145 @@ class SanskritEngine:
         suggested = valid[0]
         if self._is_nasal_orthographic_variant(slp1_word, suggested):
             return None
+        if self._unlicensed_natva(slp1_word, suggested):
+            return None
         return suggested
+
+    # ------------------------------------------------------------------
+    # Repairs for unrecognised words whose damage is of a known shape
+    # ------------------------------------------------------------------
+    # Each returns a single spelling, derived from real grammar and checked
+    # against the lexicon, or None. They run only on a word the lexicon does
+    # not know, so they can never touch a correct one.
+
+    _CONSONANTS = frozenset("kKgGNcCjJYwWqQRtTdDnpPbBmyrlvSzsh")
+
+    def _repair_missing_virama(self, slp1_word: str) -> Optional[str]:
+        """फलम -> फलम्: the final consonant's virama was left off.
+
+        A word ending in consonant + a that is unknown, while the word without
+        that final a is a recognised form.
+        """
+        if len(slp1_word) < 3 or not slp1_word.endswith("a"):
+            return None
+        if slp1_word[-2] not in self._CONSONANTS:
+            return None
+        candidate = slp1_word[:-1]
+        # Only -म्. A missing virama after t, n or s is indistinguishable from
+        # ordinary sandhi (साधयिष्यत इति is साधयिष्यते + इति).
+        if candidate[-1] != "m":
+            return None
+        return candidate if self._is_recognized(candidate) else None
+
+    def _repair_visarga_letter(self, slp1_word: str) -> Optional[str]:
+        """रामह् -> रामः: the letter ह् typed where the visarga ः belongs."""
+        if len(slp1_word) < 3 or not slp1_word.endswith("h") or slp1_word[-2] in self._CONSONANTS:
+            return None
+        candidate = slp1_word[:-1] + "H"
+        return candidate if self._is_recognized(candidate) else None
+
+    _PARTICLES = ("api", "iti", "eva", "asti")
+
+    def _repair_unjoined_particle(self, slp1_word: str) -> Optional[str]:
+        """ततपि -> तदपि: a short word and a particle typed straight onto each other.
+
+        Both halves are recognised, the written form is their bare
+        concatenation, and the sandhi that should join them changes it.
+        """
+        for particle in self._PARTICLES:
+            if not slp1_word.endswith(particle) or len(slp1_word) <= len(particle) + 1:
+                continue
+            head = slp1_word[: -len(particle)]
+            if not self._recognized(head) or not self._recognized(particle):
+                continue
+            joined = self._join_pieces([head, particle])
+            # तदपि is not a Kosha word; it is accepted as a sandhi-joined pair,
+            # so that is the test the joined form has to pass.
+            if joined and not self._same_written_form(slp1_word, joined) and (
+                self._recognized(joined) or self._is_productively_composite(joined)
+            ):
+                return joined
+        return None
+
+    def _dhatu_by_root(self) -> dict:
+        index = self.__dict__.get("_dhatu_root_index")
+        if index is None:
+            index = {}
+            vg = self._verb_grammar
+            for entry in vg._entries.values():
+                index.setdefault(vg.clean_root(entry.dhatu.aupadeshika), []).append(entry.dhatu)
+            self._dhatu_root_index = index
+        return index
+
+    def _repair_krdanta(self, slp1_word: str) -> Optional[str]:
+        """पठक्त्वा -> पठित्वा, गम्क्त्वा -> गत्वा, लिख्तुम् -> लेखितुम्.
+
+        A root with -क्त्वा or -तुम् glued straight on, as a learner writes
+        it. The right form is derived from the root; where the grammar gives
+        more than one, the first in alphabetical order is shown.
+        """
+        from vidyut.prakriya import Krt, Pada, Pratipadika
+
+        for suffix, krt in (("ktvA", Krt.ktvA), ("tum", Krt.tumun)):
+            if not slp1_word.endswith(suffix) or len(slp1_word) <= len(suffix) + 1:
+                continue
+            written = slp1_word[: -len(suffix)]
+            # पठक्त्वा carries the root's inherent अ: try the root with and without it.
+            roots = [written] + ([written[:-1]] if written.endswith("a") else [])
+            forms: set[str] = set()
+            for root in roots:
+                for dhatu in self._dhatu_by_root().get(root, []):
+                    try:
+                        forms |= {r.text for r in self._verb_grammar._vyakarana.derive(
+                            Pada.make_avyaya(Pratipadika.krdanta(dhatu, krt)))}
+                    except Exception:
+                        continue
+            if forms:
+                return sorted(forms)[0]
+        return None
+
+    def _all_passive_forms(self) -> set[str]:
+        cached = self.__dict__.get("_passive_form_cache")
+        if cached is None:
+            from vidyut.prakriya import Lakara, Pada, Prayoga, Purusha, Vacana
+            cached = set()
+            for dhatus in self._dhatu_by_root().values():
+                for dhatu in dhatus:
+                    try:
+                        cached |= {r.text for r in self._verb_grammar._vyakarana.derive(
+                            Pada.Tinanta(dhatu, Prayoga.Karmani, Lakara.Lat, Purusha.Prathama, Vacana.Eka))}
+                    except Exception:
+                        continue
+            self._passive_form_cache = cached
+        return cached
+
+    def _repair_passive(self, slp1_word: str) -> Optional[str]:
+        """गाय्यते -> गीयते: a passive written with the wrong stem.
+
+        Only for a word that already looks like a passive (-यते), and only when
+        exactly one real passive form is within two letters of it.
+        """
+        if not slp1_word.endswith("yate") or len(slp1_word) < 5:
+            return None
+        near = []
+        for form in self._all_passive_forms():
+            if abs(len(form) - len(slp1_word)) > 1 or form[0] != slp1_word[0]:
+                continue
+            if self._edit_distance_within(form, slp1_word, 2):
+                near.append(form)
+        return near[0] if len(near) == 1 else None
+
+    @staticmethod
+    def _edit_distance_within(a: str, b: str, limit: int) -> bool:
+        if abs(len(a) - len(b)) > limit:
+            return False
+        previous = list(range(len(b) + 1))
+        for i, ca in enumerate(a, 1):
+            current = [i]
+            for j, cb in enumerate(b, 1):
+                current.append(min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (ca != cb)))
+            previous = current
+        return previous[-1] <= limit
 
     def check_word(
         self, slp1_word: str
@@ -825,6 +1096,20 @@ class SanskritEngine:
 
         Returns (is_valid, lemma, analysis, underlying_slp1, suggestion_deva, rule_citation).
         """
+        # A well-known misspelling is wrong even where the lexicon accepts the
+        # word as spelled (परिक्षा, अध्यनम्). The corrected word must itself be recognised.
+        for wrong, right in COMMON_MISSPELLINGS:
+            if slp1_word.startswith(wrong):
+                fixed = right + slp1_word[len(wrong):]
+                if self._is_recognized(fixed):
+                    return (
+                        False, None,
+                        "Spelling error: a common misspelling",
+                        slp1_word,
+                        transliterate(fixed, Scheme.Slp1, Scheme.Devanagari),
+                        "वर्ण-शुद्धिः (Spelling Correction)",
+                    )
+
         is_valid, lemma_deva, analysis, underlying = self._raw_check(slp1_word)
 
         # A finite verb outranks a nominal homograph for display purposes.
@@ -914,11 +1199,48 @@ class SanskritEngine:
         if self._missed_sandhi_joins_a_word(slp1_word):
             return False, None, None, slp1_word, None, None
 
+        # Repairs for damage of a known shape. Each is derived from grammar and
+        # checked against the lexicon; see the methods above.
+        for repair, reason in (
+            (self._repair_missing_virama, "the final consonant needs its virama"),
+            (self._repair_visarga_letter, "the visarga is written ः, not the letter ह्"),
+            (self._repair_unjoined_particle, "the sandhi between the two words has not been applied"),
+            (self._repair_krdanta, "a root with -क्त्वा or -तुम् glued on is not a finished form"),
+        ):
+            fixed = repair(slp1_word)
+            if fixed:
+                return (
+                    False,
+                    None,
+                    f"Spelling error: {reason}",
+                    slp1_word,
+                    transliterate(fixed, Scheme.Slp1, Scheme.Devanagari),
+                    "वर्ण-शुद्धिः (Spelling Correction)",
+                )
+
+        # A न left standing where णत्व (८.४.१–२) requires ण: रामेन, वर्षेन. Tried
+        # before the confusion table, which would otherwise reach some other
+        # one-letter neighbour first (वर्षेन -> वर्शेन).
+        natva = self._natva_correction(slp1_word)
+        if natva:
+            return (
+                False,
+                None,
+                "Spelling error: 'ण' should be used instead of 'न' (णत्व)",
+                slp1_word,
+                transliterate(natva, Scheme.Slp1, Scheme.Devanagari),
+                "रषाभ्यां नो णः समानपदे (८.४.१) / अट्कुप्वाङ्नुम्व्यवायेऽपि (८.४.२)",
+            )
+
         # Check for orthographic/spelling typing substitutions (e.g. viDyArTI -> vidyArTI)
         for old, new, reason in ORTHOGRAPHIC_SUBSTITUTIONS:
             if old in slp1_word:
                 cand = slp1_word.replace(old, new)
                 c_valid, c_lemma, c_ana, _ = self._raw_check(cand)
+                if c_valid and self._unlicensed_natva(slp1_word, cand):
+                    # No णत्व rule applies here (शनैर् -> शणैर्): the word is
+                    # left for review rather than handed to a weaker guess.
+                    return False, None, None, slp1_word, None, None
                 if c_valid:
                     cand_deva = transliterate(cand, Scheme.Slp1, Scheme.Devanagari)
                     return (
@@ -1033,6 +1355,8 @@ class SanskritEngine:
                 lex_entry = self._lexicon.lookup(w_slp1)
                 if lex_entry and lex_entry.subanta is not None:
                     nominal_entries.append(lex_entry.subanta)
+                    nominal_entries.extend(lex_entry.more_subantas)
+                nominal_entries = _with_prathama_twins(nominal_entries)
             verb_readings = self._verb_grammar.lookup(w_slp1)
 
             tok = TokenResult(
@@ -1198,50 +1522,160 @@ class SanskritEngine:
     def _apply_scholar(self, result: CheckResult) -> None:
         """Let Qwen read the whole sentence.
 
-        A missing visarga becomes an error only when Qwen names that word, the
-        suggestion is the same word plus ः, and the lexicon has that form.
-        Anything else Qwen says stays a review note. A word that already has
-        an asserted suggestion, such as गमति, is left alone. If Qwen cannot
-        load, the sentence is unchanged.
+        A finding becomes an error when Qwen is sure and the suggested word is
+        a real form: wrong case, agreement, sentence formation, spelling, or a
+        missing visarga. A guess that names no real word stays a review note.
+        A word that already has a derived suggestion, such as गमति, is left
+        alone. Optional sandhi between two printed words is ignored. If Qwen
+        cannot load, the sentence is unchanged.
         """
-        findings = self._scholar.review(result.input_text)
+        lines, flagged, compounds = self._scholar_context(result)
+        findings = self._scholar.review(result.input_text, lines, flagged, compounds)
         if not findings:
             return
         for finding in findings:
             word = str(finding.get("word") or "").strip()
-            suggestion = str(finding.get("suggestion") or "").strip()
-            severity = str(finding.get("severity") or "review")
+            suggestion = str(finding.get("suggestion") or "").strip().strip("।.")
+            severity = str(finding.get("severity") or "review").strip().lower()
             reason = str(finding.get("reason") or "").strip()
+            kind = str(finding.get("kind") or "").strip().lower()
+            if not word or not suggestion or suggestion == word:
+                continue
             for index, tok in enumerate(result.tokens):
                 if tok.text_deva != word:
                     continue
                 # गमति already has a derived fix. A samāsa or sandhi note
                 # already explains the word. The scholar does not replace those.
                 if tok.suggestion and tok.severity == "error":
-                    continue
+                    break
                 if tok.samasa_issue or tok.sandhi_issue:
-                    continue
+                    break
                 nxt = result.tokens[index + 1].text_deva if index + 1 < len(result.tokens) else ""
                 if self._is_unjoined_sandhi_suggestion(word, suggestion, nxt):
-                    continue
-                if severity == "error" and self._is_restored_visarga(word, suggestion):
-                    tok.is_valid = False
-                    tok.status = "invalid"
-                    tok.severity = "error"
-                    tok.suggestion = suggestion
-                    tok.rule = "Qwen"
-                    tok.karaka_issue = f"Missing visarga → {suggestion}"
-                    if reason:
-                        tok.analysis = reason
-                    continue
+                    break
+                real = self._scholar_suggestion_is_real(suggestion)
+                grammar_kind = kind in {
+                    "case", "agreement", "sentence", "spelling", "visarga",
+                    "samasa", "upapada", "sandhi",
+                    "vibhakti", "krdanta", "taddhita", "tinanta", "other",
+                }
+                # High confidence plus a real word is an error. A low-confidence
+                # guess, or a string that is not a word, stays a review note.
+                confirmed = real and severity == "error" and grammar_kind
+                if confirmed and self._is_restored_visarga(word, suggestion):
+                    self._mark_scholar(
+                        tok, suggestion, "invalid",
+                        reason or f"Missing visarga → {suggestion}",
+                    )
+                    break
+                if confirmed:
+                    if kind == "agreement":
+                        status = "agreement_error"
+                    elif kind == "upapada":
+                        status = "upapada_error"
+                    elif kind == "spelling":
+                        status = "invalid"
+                    else:
+                        status = "karaka_error"
+                    self._mark_scholar(
+                        tok, suggestion, status, reason or f"Scholar → {suggestion}",
+                    )
+                    break
                 if tok.status != "valid" and tok.severity == "error":
-                    continue
+                    break
                 note = reason or f"Scholar review → {suggestion}"
                 tok.status = "invalid"
                 tok.severity = "review"
                 tok.suggestion = suggestion
                 tok.rule = "Qwen"
                 tok.karaka_issue = note
+                break
+
+    def _scholar_context(self, result: CheckResult) -> tuple[list[str], list[dict], list[str]]:
+        """What the engine already knows, so the scholar does not repeat it."""
+        lines = [self._scholar_token_line(tok) for tok in result.tokens]
+        flagged = [
+            {
+                "token": tok.text_deva,
+                "type": tok.status,
+                "suggestion": tok.suggestion or "",
+            }
+            for tok in result.tokens
+            if tok.status != "valid"
+        ]
+        compounds = [
+            f"{item.compound_text} | {item.compound_type} | {item.vigraha_vakya}"
+            for item in result.compounds
+        ]
+        return lines, flagged, compounds
+
+    def _scholar_token_line(self, tok: TokenResult) -> str:
+        particle = _SCHOLAR_PARTICLE.get(tok.text_deva)
+        if particle:
+            return f"{tok.text_deva} | - | {particle} | recognised"
+        try:
+            ranked = self._karaka_engine._faithful_top(tok)
+        except Exception:
+            ranked = []
+        # A noun that also has a stray verb homograph stays a noun. सन्ति has
+        # no nominal reading, so it is described as a verb.
+        if tok.verb_readings and not ranked:
+            form = tok.verb_readings[0]
+            detail = f"तिङन्त {form.prayoga.name} {form.purusha.name} {form.vacana.name}"
+            flag = "recognised" if tok.is_valid else "unrecognised"
+            return f"{tok.text_deva} | {tok.lemma or '-'} | {detail} | {flag}"
+        if not ranked and tok.analysis and str(tok.analysis).startswith("Avyaya"):
+            return f"{tok.text_deva} | - | अव्यय | recognised"
+        seen: list[tuple[str, str]] = []
+        for entry in ranked:
+            stem = getattr(entry.pratipadika_entry, "lemma", None) or tok.lemma or "-"
+            stem = self._scholar_lemma(stem)
+            detail = " ".join(
+                part
+                for part in (
+                    _SCHOLAR_GENDER.get(entry.linga.name, ""),
+                    _SCHOLAR_CASE.get(entry.vibhakti.name, entry.vibhakti.name),
+                    _SCHOLAR_NUMBER.get(entry.vacana.name, ""),
+                )
+                if part
+            )
+            pair = (stem, detail)
+            if pair not in seen:
+                seen.append(pair)
+        if seen:
+            detail = "; ".join(bit for _, bit in seen[:3])
+            return f"{tok.text_deva} | {seen[0][0]} | {detail} | recognised"
+        if not tok.is_valid:
+            return f"{tok.text_deva} | - | UNRECOGNISED"
+        return f"{tok.text_deva} | {self._scholar_lemma(tok.lemma or '-')} | - | recognised"
+
+    @staticmethod
+    def _scholar_lemma(lemma: str) -> str:
+        if not lemma or not lemma.isascii():
+            return lemma or "-"
+        try:
+            return transliterate(lemma, Scheme.Slp1, Scheme.Devanagari)
+        except Exception:
+            return lemma
+
+    @staticmethod
+    def _mark_scholar(tok, suggestion: str, status: str, note: str) -> None:
+        tok.is_valid = False
+        tok.status = status
+        tok.severity = "error"
+        tok.suggestion = suggestion
+        tok.rule = "Qwen"
+        tok.karaka_issue = note
+
+    def _scholar_suggestion_is_real(self, suggestion: str) -> bool:
+        """True when the suggested replacement is one real Sanskrit word."""
+        if not suggestion or any(ch.isspace() for ch in suggestion):
+            return False
+        try:
+            slp1 = transliterate(suggestion, Scheme.Devanagari, Scheme.Slp1)
+        except Exception:
+            return False
+        return self._is_recognized(slp1)
 
     @staticmethod
     def _is_unjoined_sandhi_suggestion(word: str, suggestion: str, nxt: str) -> bool:
@@ -1614,6 +2048,27 @@ class SanskritEngine:
             f"Incorrectly fused. {shown} joins as {expected}, "
             f"not as written. Offered for review, not reported as an error."
         )
+
+        # Two words typed straight onto each other, with no space and no sandhi,
+        # where the junction cannot stand as written: a visarga cannot sit
+        # inside a word before a vowel, and two vowels never meet unjoined. That
+        # is an error, not a style question. A junction that is merely
+        # unusual (consonant to consonant) stays a review note.
+        if len(slp_pieces) == 2 and "".join(deva_pieces) == tok.text_deva:
+            first = transliterate(deva_pieces[0], Scheme.Devanagari, Scheme.Slp1)
+            second = transliterate(deva_pieces[1], Scheme.Devanagari, Scheme.Slp1)
+            impossible = second[:1] in _VOWELS and (first.endswith("H") or first[-1:] in _VOWELS)
+            if impossible:
+                tok.severity = "error"
+                # Where the visarga merely drops and the vowels stay apart
+                # (नरः + इति), the right spelling is two words, not one.
+                if first.endswith("H") and joined == first[:-1] + second:
+                    tok.suggestion = " ".join(
+                        transliterate(x, Scheme.Slp1, Scheme.Devanagari) for x in (first[:-1], second))
+                tok.samasa_issue = (
+                    f"Incorrectly fused. {shown} cannot be written together as it stands; "
+                    f"the correct form is {tok.suggestion}."
+                )
 
     def _accepted_split(self, pieces_iast: list[str] | None) -> tuple[list[str], list[str]] | None:
         if not pieces_iast or len(pieces_iast) < 2:
